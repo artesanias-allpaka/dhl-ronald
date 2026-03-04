@@ -1,0 +1,1526 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>DHL Manager — Ronald Mamani</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
+  import { getFirestore, collection, addDoc, getDocs, doc, updateDoc, onSnapshot, query, orderBy, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyA8mBuWhOgYHJc5Rv3pQ7u1UwRoIPqIrpQ",
+    authDomain: "gestion-dhl-ronald.firebaseapp.com",
+    projectId: "gestion-dhl-ronald",
+    storageBucket: "gestion-dhl-ronald.firebasestorage.app",
+    messagingSenderId: "1073084002315",
+    appId: "1:1073084002315:web:37d34e485d3820e588570e"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+
+  // ─── DATOS INICIALES ───────────────────────────────────────────
+  const DUENOS = {
+    "ALLPAKA": "RONALD", "PERUALPAKITAS": "RONALD", "AHRAPERUART": "RONALD", "YASMANI MAMANI": "RONALD",
+    "KINTUPERU": "ELY", "INCAPERUSHOP": "ELY",
+    "KINTUALPACA": "NANCY",
+    "SONQOPERU": "CRIS", "AWAYPERU": "CRIS",
+    "HANDMADEALPACAPERU": "RONI", "KUZCOHANDMADE LLC": "RONI"
+  };
+
+  const COLORES = { RONALD: "#00d4ff", ELY: "#ff6b6b", NANCY: "#ffd93d", CRIS: "#6bcb77", RONI: "#c77dff" };
+
+  // ─── 17TRACK API ───────────────────────────────────────────────
+  const TRACK17_KEY = "DC4F7C99D66C682FDF8186CD5FD42959";
+  const TRACK17_CARRIER = 2151; // DHL Express código en 17track
+
+  const ESTADOS_MAP = {
+    0:  "No encontrado",
+    10: "Información recibida",
+    20: "En tránsito",
+    25: "En camino para entrega",
+    30: "Intento fallido",
+    35: "Alerta",
+    40: "Entregado",
+    50: "Caducado"
+  };
+
+  async function actualizarEstados17track() {
+    // Solo los envíos activos (no cancelados)
+    var activos = ENVIOS_GENERADOS.filter(function(e){ return e.estado !== "Cancelado"; });
+    if (activos.length === 0) return;
+
+    // Paso 1: Registrar AWBs en 17track (máx 40 por request)
+    var chunks = [];
+    for (var i=0; i<activos.length; i+=40) chunks.push(activos.slice(i,i+40));
+
+    for (var c=0; c<chunks.length; c++) {
+      var payload = chunks[c].map(function(e){ return {number: e.awb, carrier: TRACK17_CARRIER}; });
+      try {
+        await fetch("https://api.17track.net/track/v2.2/register", {
+          method: "POST",
+          headers: {"Content-Type":"application/json", "17token": TRACK17_KEY},
+          body: JSON.stringify(payload)
+        });
+      } catch(err) { console.warn("17track register error:", err); }
+    }
+
+    // Paso 2: Consultar estados actuales
+    var allNums = activos.map(function(e){ return {number: e.awb, carrier: TRACK17_CARRIER}; });
+    var allChunks = [];
+    for (var i=0; i<allNums.length; i+=40) allChunks.push(allNums.slice(i,i+40));
+
+    var actualizados = 0;
+    for (var c=0; c<allChunks.length; c++) {
+      try {
+        var res = await fetch("https://api.17track.net/track/v2.2/gettrackinfo", {
+          method: "POST",
+          headers: {"Content-Type":"application/json", "17token": TRACK17_KEY},
+          body: JSON.stringify(allChunks[c])
+        });
+        var data = await res.json();
+        if (data.data && data.data.accepted) {
+          data.data.accepted.forEach(function(item) {
+            var awb = item.number;
+            var trackInfo = item.track;
+            if (!trackInfo) return;
+
+            // Estado del paquete
+            var statusCode = trackInfo.e;
+            var estadoNuevo = ESTADOS_MAP[statusCode] || "En tránsito";
+
+            // Normalizar al formato de la app
+            var estadoApp = "En transito";
+            if (statusCode === 40) estadoApp = "Entregado";
+            else if (statusCode === 50) estadoApp = "Caducado";
+            else if (statusCode === 0) estadoApp = "No encontrado";
+            else if (statusCode === 30) estadoApp = "Intento fallido";
+
+            // Último evento
+            var ultimoEvento = "";
+            var ultimaFechaEvento = "";
+            if (trackInfo.z && trackInfo.z.length > 0) {
+              var ultimo = trackInfo.z[0];
+              ultimoEvento = ultimo.z || "";
+              ultimaFechaEvento = ultimo.a ? ultimo.a.substring(0,10) : "";
+            }
+
+            // Actualizar en ENVIOS_GENERADOS
+            var envio = null;
+            for (var i=0; i<ENVIOS_GENERADOS.length; i++) {
+              if (ENVIOS_GENERADOS[i].awb === awb) { envio = ENVIOS_GENERADOS[i]; break; }
+            }
+            if (envio) {
+              envio.estado = estadoApp;
+              envio.estadoDetalle = estadoNuevo;
+              envio.ultimoEvento = ultimoEvento;
+              envio.ultimaActualizacion = ultimaFechaEvento;
+              actualizados++;
+            }
+          });
+        }
+      } catch(err) { console.warn("17track gettrackinfo error:", err); }
+    }
+
+    console.log("17track: " + actualizados + " envios actualizados");
+    // Guardar en Firebase para persistir
+    if (actualizados > 0) {
+      try {
+        var {setDoc, doc: docFn} = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js");
+        for (var i=0; i<ENVIOS_GENERADOS.length; i++) {
+          var e = ENVIOS_GENERADOS[i];
+          if (e.ultimaActualizacion) {
+            await setDoc(docFn(db, "tracking_estados", e.awb), {
+              awb: e.awb, estado: e.estado, estadoDetalle: e.estadoDetalle||"",
+              ultimoEvento: e.ultimoEvento||"", ultimaActualizacion: e.ultimaActualizacion,
+              sync: new Date().toISOString()
+            });
+          }
+        }
+      } catch(err) { console.warn("Firebase tracking save error:", err); }
+    }
+    return actualizados;
+  }
+
+  const FACTURAS_INICIALES = [
+    { numero: "F300-615612", fecha: "2026-02-28", vencimiento: "2026-03-07", estado: "PENDIENTE", total: 64.46,
+      tiendas: { AHRAPERUART: 26.27, INCAPERUSHOP: 28.36 } },
+    { numero: "F300-614195", fecha: "2026-02-26", vencimiento: "2026-03-05", estado: "PENDIENTE", total: 492.14,
+      tiendas: { PERUALPAKITAS: 90.55, KUZCOHANDMADE: 103.16, ALLPAKA: 28.36, KINTUALPACA: 75.16, SONQOPERU: 78.65, HANDMADEALPACAPERU: 41.19 } },
+    { numero: "F300-612780", fecha: "2026-02-19", vencimiento: "2026-02-26", estado: "VENCIDA", total: 660.62,
+      tiendas: { KINTUPERU: 35.59, HANDMADEALPACAPERU: 133.78, PERUALPAKITAS: 106.99, KINTUALPACA: 63.19, SONQOPERU: 108.90, ALLPAKA: 111.40 } },
+    { numero: "F362-47802", fecha: "2026-02-18", vencimiento: "2026-02-25", estado: "VENCIDA", total: 32.26,
+      tiendas: { PERUALPAKITAS: 27.34 } },
+    { numero: "F362-47726", fecha: "2026-02-16", vencimiento: "2026-02-23", estado: "VENCIDA", total: 27.54,
+      tiendas: { ALLPAKA: 23.34 } },
+    { numero: "F300-611044", fecha: "2026-02-12", vencimiento: "2026-02-19", estado: "VENCIDA", total: 813.11,
+      tiendas: { PERUALPAKITAS: 145.87, KUZCOHANDMADE: 115.13, ALLPAKA: 93.10, INCAPERUSHOP: 28.66, KINTUPERU: 145.73, SONQOPERU: 80.54, KINTUALPACA: 26.46, AHRAPERUART: 26.27 } },
+  ];
+
+  // ─── ESTADO APP ────────────────────────────────────────────────
+  let facturas = [];
+  let pagos = [];
+  let vistaActual = "dashboard";
+  let filtroPersona = "TODOS";
+  let modalAbierto = null;
+
+  // ─── FIREBASE LISTENERS ────────────────────────────────────────
+  async function inicializar() {
+    mostrarLoader(true);
+    
+    // Cargar facturas
+    onSnapshot(collection(db, "facturas"), snap => {
+      facturas = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      if (facturas.length === 0) cargarDatosIniciales();
+      else renderizar();
+    });
+
+    // Cargar pagos
+    onSnapshot(collection(db, "pagos"), snap => {
+      pagos = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      renderizar();
+    });
+
+    // Cargar cotizados guardados
+    try {
+      const cotSnap = await getDocs(collection(db, "cotizados"));
+      cotSnap.forEach(d => {
+        const data = d.data();
+        const envio = TODOS_ENVIOS.find(e => e.awb === data.awb);
+        if (envio) envio.cotizado = data.cotizado;
+      });
+    } catch(e) { console.log("Sin cotizados aún"); }
+
+    // Iniciar tracking 17track automático
+    inicializarTracking();
+  }
+
+  async function inicializarTracking() {
+    // Cargar estados guardados desde Firebase primero (para mostrar rápido)
+    try {
+      var {getDocs: getD, collection: col} = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js");
+      var snap = await getDocs(collection(db, "tracking_estados"));
+      snap.forEach(function(d) {
+        var data = d.data();
+        var envio = null;
+        for (var i=0; i<ENVIOS_GENERADOS.length; i++) {
+          if (ENVIOS_GENERADOS[i].awb === data.awb) { envio = ENVIOS_GENERADOS[i]; break; }
+        }
+        if (envio) {
+          envio.estado = data.estado;
+          envio.estadoDetalle = data.estadoDetalle||"";
+          envio.ultimoEvento = data.ultimoEvento||"";
+          envio.ultimaActualizacion = data.ultimaActualizacion||"";
+        }
+      });
+    } catch(err) { console.warn("Sin tracking guardado:", err); }
+
+    // Luego actualizar en tiempo real con 17track
+    mostrarNotificacion("🔄 Actualizando estados de envíos...");
+    var n = await actualizarEstados17track();
+    if (n > 0) {
+      mostrarNotificacion("✅ " + n + " envíos actualizados desde 17track");
+      renderizar();
+    } else {
+      mostrarNotificacion("📡 Estados sincronizados con 17track");
+    }
+  }
+
+  async function cargarDatosIniciales() {
+    for (const f of FACTURAS_INICIALES) {
+      await addDoc(collection(db, "facturas"), { ...f, creadoEn: serverTimestamp() });
+    }
+  }
+
+  // ─── CÁLCULOS ──────────────────────────────────────────────────
+  function getTotalPagadoPorFactura(facturaNumero) {
+    return pagos.filter(p => p.facturaNumero === facturaNumero).reduce((s, p) => s + p.monto, 0);
+  }
+
+  function getSaldoPorPersona(persona) {
+    let deuda = 0;
+    for (const f of facturas) {
+      for (const [tienda, monto] of Object.entries(f.tiendas || {})) {
+        const tiendaNorm = tienda.replace("KUZCOHANDMADE", "KUZCOHANDMADE LLC");
+        if (DUENOS[tiendaNorm] === persona || DUENOS[tienda] === persona) deuda += monto;
+      }
+    }
+    const pagado = pagos.filter(p => p.persona === persona).reduce((s, p) => s + p.monto, 0);
+    return { deuda: deuda, pagado, saldo: deuda - pagado };
+  }
+
+  function getTotalGeneral() {
+    const totalDeuda = facturas.reduce((s, f) => s + (f.total || 0), 0);
+    const totalPagado = pagos.reduce((s, p) => s + p.monto, 0);
+    return { deuda: totalDeuda, pagado: totalPagado, saldo: totalDeuda - totalPagado };
+  }
+
+  // ─── ACCIONES ──────────────────────────────────────────────────
+  async function agregarPago(persona, monto, concepto, voucher) {
+    await addDoc(collection(db, "pagos"), {
+      persona, monto: parseFloat(monto), concepto, voucher: voucher || "",
+      fecha: new Date().toISOString().split("T")[0],
+      creadoEn: serverTimestamp()
+    });
+    cerrarModal();
+    mostrarNotificacion(`✅ Pago de $${monto} registrado para ${persona}`);
+  }
+
+  async function agregarFactura(datos) {
+    await addDoc(collection(db, "facturas"), { ...datos, creadoEn: serverTimestamp() });
+    cerrarModal();
+    mostrarNotificacion(`✅ Factura ${datos.numero} agregada`);
+  }
+
+  // ─── RENDER ────────────────────────────────────────────────────
+  function renderizar() {
+    mostrarLoader(false);
+    document.getElementById("nav-badge").textContent = facturas.filter(f => f.estado === "VENCIDA").length;
+    if (vistaActual === "dashboard") renderDashboard();
+    else if (vistaActual === "facturas") renderFacturas();
+    else if (vistaActual === "pagos") renderPagos();
+    else if (vistaActual === "personas") renderPersonas();
+    else if (vistaActual === "envios") renderEnvios();
+    else if (vistaActual === "transito") renderTransito();
+    else if (vistaActual === "importar") renderImportar();
+  }
+
+  function renderDashboard() {
+    const total = getTotalGeneral();
+    const personas = ["RONALD", "ELY", "NANCY", "CRIS", "RONI"];
+    
+    document.getElementById("contenido").innerHTML = `
+      <div class="seccion-titulo">RESUMEN GENERAL</div>
+      
+      <div class="cards-top">
+        <div class="card-stat card-rojo">
+          <div class="stat-label">DEUDA TOTAL</div>
+          <div class="stat-valor">$${total.deuda.toFixed(2)}</div>
+          <div class="stat-sub">6 facturas activas</div>
+        </div>
+        <div class="card-stat card-verde">
+          <div class="stat-label">PAGADO</div>
+          <div class="stat-valor">$${total.pagado.toFixed(2)}</div>
+          <div class="stat-sub">${pagos.length} pagos registrados</div>
+        </div>
+        <div class="card-stat card-azul">
+          <div class="stat-label">SALDO PENDIENTE</div>
+          <div class="stat-valor">$${total.saldo.toFixed(2)}</div>
+          <div class="stat-sub">${facturas.filter(f=>f.estado==="VENCIDA").length} facturas vencidas ⚠️</div>
+        </div>
+      </div>
+
+      <div class="seccion-titulo" style="margin-top:2rem">POR PERSONA</div>
+      <div class="personas-grid">
+        ${personas.map(p => {
+          const s = getSaldoPorPersona(p);
+          const pct = s.deuda > 0 ? Math.round((s.pagado / s.deuda) * 100) : 0;
+          return `
+          <div class="persona-card" onclick="abrirModalPago('${p}')">
+            <div class="persona-header">
+              <div class="persona-dot" style="background:${COLORES[p]}"></div>
+              <span class="persona-nombre">${p}</span>
+              <span class="persona-pct">${pct}%</span>
+            </div>
+            <div class="persona-deuda">$${s.saldo.toFixed(2)}</div>
+            <div class="persona-barra-bg">
+              <div class="persona-barra-fill" style="width:${pct}%;background:${COLORES[p]}"></div>
+            </div>
+            <div class="persona-detalle">Deuda: $${s.deuda.toFixed(2)} | Pagado: $${s.pagado.toFixed(2)}</div>
+            <div class="persona-boton" style="border-color:${COLORES[p]};color:${COLORES[p]}">+ REGISTRAR PAGO</div>
+          </div>`
+        }).join("")}
+      </div>
+
+      <div class="seccion-titulo" style="margin-top:2rem">ALERTAS ⚠️</div>
+      <div class="alertas-lista">
+        ${facturas.filter(f=>f.estado==="VENCIDA").map(f => `
+          <div class="alerta-item">
+            <span class="alerta-badge">VENCIDA</span>
+            <span class="alerta-num">${f.numero}</span>
+            <span class="alerta-monto">$${f.total?.toFixed(2)}</span>
+            <span class="alerta-fecha">venció ${f.vencimiento}</span>
+          </div>
+        `).join("")}
+
+      </div>
+    `;
+  }
+
+  function renderFacturas() {
+    const fechaDesde = document.getElementById("filtro-desde")?.value || "2026-01-28";
+    const fechaHasta = document.getElementById("filtro-hasta")?.value || "";
+    const filtroEstado = document.getElementById("filtro-estado")?.value || "TODOS";
+    let facturasFiltradas = facturas.filter(f => {
+      if (fechaDesde && f.fecha < fechaDesde) return false;
+      if (fechaHasta && f.fecha > fechaHasta) return false;
+      if (filtroEstado !== "TODOS" && f.estado !== filtroEstado) return false;
+      return true;
+    }).sort((a,b) => b.fecha?.localeCompare(a.fecha));
+    const totalFiltrado = facturasFiltradas.reduce((s,f) => s + (f.total||0), 0);
+    const saldoFiltrado = facturasFiltradas.reduce((s,f) => s + (f.total - getTotalPagadoPorFactura(f.numero)), 0);
+    document.getElementById("contenido").innerHTML = `
+      <div class="seccion-titulo">FACTURAS DHL
+        <button class="btn-agregar" onclick="abrirModalFactura()">+ NUEVA FACTURA</button>
+      </div>
+      <div class="filtros-bar">
+        <div class="filtro-grupo"><label>DESDE</label><input type="date" id="filtro-desde" value="${fechaDesde}" onchange="window._goF()"></div>
+        <div class="filtro-grupo"><label>HASTA</label><input type="date" id="filtro-hasta" value="${fechaHasta}" onchange="window._goF()"></div>
+        <div class="filtro-grupo"><label>ESTADO</label><select id="filtro-estado" onchange="window._goF()"><option value="TODOS" ${filtroEstado==="TODOS"?"selected":""}>TODOS</option><option value="PENDIENTE" ${filtroEstado==="PENDIENTE"?"selected":""}>PENDIENTE</option><option value="VENCIDA" ${filtroEstado==="VENCIDA"?"selected":""}>VENCIDA</option><option value="PAGADA" ${filtroEstado==="PAGADA"?"selected":""}>PAGADA</option></select></div>
+        <div class="filtro-resumen"><span>${facturasFiltradas.length} facturas</span><span class="rojo mono">Total: $${totalFiltrado.toFixed(2)}</span><span style="color:var(--amarillo)" class="mono">Saldo: $${saldoFiltrado.toFixed(2)}</span></div>
+      </div>
+      <div class="tabla-wrap"><table class="tabla"><thead><tr><th>FACTURA</th><th>FECHA</th><th>VENCE</th><th>ESTADO</th><th>TOTAL</th><th>PAGADO</th><th>SALDO</th></tr></thead><tbody>
+        ${facturasFiltradas.length === 0 ? `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:2rem">Sin facturas en ese rango</td></tr>` :
+        facturasFiltradas.map(f => { const pagado = getTotalPagadoPorFactura(f.numero); const saldo = f.total - pagado; return `<tr class="${f.estado==='VENCIDA'?'fila-vencida':''}"><td class="mono">${f.numero}</td><td>${f.fecha}</td><td>${f.vencimiento}</td><td><span class="badge-estado badge-${f.estado}">${f.estado}</span></td><td class="mono">$${f.total?.toFixed(2)}</td><td class="mono verde">$${pagado.toFixed(2)}</td><td class="mono ${saldo>0?'rojo':'verde'}">$${saldo.toFixed(2)}</td></tr>`; }).join("")}
+      </tbody></table></div>
+    `;
+  }
+
+  function renderPagos() {
+    document.getElementById("contenido").innerHTML = `
+      <div class="seccion-titulo">HISTORIAL DE PAGOS
+        <button class="btn-agregar" onclick="abrirModalPagoGeneral()">+ REGISTRAR PAGO</button>
+      </div>
+      ${pagos.length === 0 ? '<div class="vacio">No hay pagos registrados aún</div>' : `
+      <div class="tabla-wrap">
+        <table class="tabla">
+          <thead>
+            <tr><th>FECHA</th><th>PERSONA</th><th>MONTO</th><th>CONCEPTO</th><th>VOUCHER</th></tr>
+          </thead>
+          <tbody>
+            ${pagos.sort((a,b) => b.fecha?.localeCompare(a.fecha)).map(p => `
+              <tr>
+                <td>${p.fecha}</td>
+                <td><span class="dot-persona" style="background:${COLORES[p.persona]}"></span>${p.persona}</td>
+                <td class="mono verde">$${p.monto?.toFixed(2)}</td>
+                <td>${p.concepto || "-"}</td>
+                <td>${p.voucher ? `<span class="voucher-tag">📎 ${p.voucher}</span>` : "-"}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>`}
+    `;
+  }
+
+function renderPersonas() {
+    const personas = ["RONALD", "ELY", "NANCY", "CRIS", "RONI"];
+    const tiendas = Object.entries(DUENOS);
+
+    // Detalle de envios por factura extraido de los PDFs
+    const ENVIOS = {
+      "F300-611044": [
+        {fecha:"28/01/2026", awb:"1636792275", destino:"IQT/TRS", tienda:"PERUALPAKITAS", destinatario:"BARBARA ANTONINI", pais:"ITALY", monto:28.59},
+        {fecha:"29/01/2026", awb:"4184129622", destino:"IQT/SLC", tienda:"KUZCOHANDMADE LLC", destinatario:"@PIECE AT PIECE MISSOULA", pais:"USA", monto:115.13},
+        {fecha:"30/01/2026", awb:"1016512921", destino:"IQT/YYC", tienda:"ALLPAKA", destinatario:"MOLLY THORN-DANEHY", pais:"CANADA", monto:29.14},
+        {fecha:"02/02/2026", awb:"1268591273", destino:"IQT/IAH", tienda:"INCAPERUSHOP", destinatario:"ELBA PARRA", pais:"USA", monto:28.66},
+        {fecha:"02/02/2026", awb:"1268593524", destino:"IQT/DCA", tienda:"KINTUPERU", destinatario:"NATALIE FILZEN", pais:"USA", monto:37.49},
+        {fecha:"03/02/2026", awb:"1138238065", destino:"IQT/NUQ", tienda:"SONQOPERU", destinatario:"BRIGITTE BOLANOS", pais:"USA", monto:26.09},
+        {fecha:"03/02/2026", awb:"1138242033", destino:"IQT/PDX", tienda:"SONQOPERU", destinatario:"DELORES DEMARINIS", pais:"USA", monto:26.09},
+        {fecha:"03/02/2026", awb:"1298132496", destino:"IQT/LNZ", tienda:"SONQOPERU", destinatario:"ROSWITHA BAMMER", pais:"AUSTRIA", monto:28.36},
+        {fecha:"03/02/2026", awb:"5751222201", destino:"IQT/SLC", tienda:"ALLPAKA", destinatario:"ALEXANDER SEREBRYAKOV", pais:"USA", monto:35.30},
+        {fecha:"03/02/2026", awb:"5751232804", destino:"IQT/NWK", tienda:"PERUALPAKITAS", destinatario:"N ELLA SHAPIR", pais:"USA", monto:28.66},
+        {fecha:"03/02/2026", awb:"5751249044", destino:"IQT/COP", tienda:"PERUALPAKITAS", destinatario:"DIANE WASHINGTON", pais:"USA", monto:30.86},
+        {fecha:"03/02/2026", awb:"5751256770", destino:"IQT/VNY", tienda:"ALLPAKA", destinatario:"JOSEPH KEARNEY", pais:"USA", monto:28.66},
+        {fecha:"04/02/2026", awb:"1195887464", destino:"IQT/ELZ", tienda:"KINTUPERU", destinatario:"DAISY DAPLIN", pais:"USA", monto:26.27},
+        {fecha:"04/02/2026", awb:"7739217802", destino:"IQT/STR", tienda:"ALLPAKA", destinatario:"ERICH HINDERER", pais:"GERMANY", monto:28.36},
+        {fecha:"04/02/2026", awb:"7739228851", destino:"IQT/BFI", tienda:"AHRAPERUART", destinatario:"LESLIE WALLACE", pais:"USA", monto:26.27},
+        {fecha:"05/02/2026", awb:"3507870951", destino:"IQT/RTM", tienda:"PERUALPAKITAS", destinatario:"DEBBIE GERHARTS", pais:"NETHERLANDS", monto:28.36},
+        {fecha:"05/02/2026", awb:"7012779745", destino:"IQT/LGW", tienda:"PERUALPAKITAS", destinatario:"SAM REEKIE", pais:"UK", monto:28.36},
+        {fecha:"06/02/2026", awb:"7856047846", destino:"IQT/BSL", tienda:"KINTUPERU", destinatario:"MONIKA ITEN", pais:"SWITZERLAND", monto:55.70},
+        {fecha:"06/02/2026", awb:"7856057580", destino:"IQT/DCA", tienda:"KINTUPERU", destinatario:"ALLISON ESQUEN-ROCA", pais:"USA", monto:26.27},
+        {fecha:"06/02/2026", awb:"9641084261", destino:"IQT/SFO", tienda:"KINTUALPACA", destinatario:"HEATHER DEWOLF", pais:"USA", monto:26.46},
+      ],
+      "F300-612780": [
+        {fecha:"29/01/2026", awb:"4184164471", destino:"IQT/DCA", tienda:"KINTUPERU", destinatario:"NATALIE FILZEN", pais:"USA", monto:35.59},
+        {fecha:"06/02/2026", awb:"5751395930", destino:"IQT/BNE", tienda:"HANDMADEALPACAPERU", destinatario:"ALYSE PIPPARD", pais:"AUSTRALIA", monto:105.06},
+        {fecha:"09/02/2026", awb:"1187331865", destino:"IQT/YHM", tienda:"HANDMADEALPACAPERU", destinatario:"TONY NUCCITELLI", pais:"CANADA", monto:28.72},
+        {fecha:"09/02/2026", awb:"3793309170", destino:"IQT/FRA", tienda:"PERUALPAKITAS", destinatario:"BIANCA SHAH", pais:"GERMANY", monto:28.36},
+        {fecha:"09/02/2026", awb:"3793324706", destino:"IQT/EIN", tienda:"KINTUALPACA", destinatario:"BEPPIE VERDUYN", pais:"NETHERLANDS", monto:63.19},
+        {fecha:"09/02/2026", awb:"6694301972", destino:"IQT/BOS", tienda:"SONQOPERU", destinatario:"TAMBER WOODWORTH", pais:"USA", monto:26.09},
+        {fecha:"09/02/2026", awb:"6694307826", destino:"IQT/ZRH", tienda:"SONQOPERU", destinatario:"SANDRA BAUMLI", pais:"SWITZERLAND", monto:28.36},
+        {fecha:"10/02/2026", awb:"3331769840", destino:"IQT/TTN", tienda:"PERUALPAKITAS", destinatario:"MIKE VILLARINO", pais:"USA", monto:26.27},
+        {fecha:"10/02/2026", awb:"3331783545", destino:"IQT/BOS", tienda:"ALLPAKA", destinatario:"LAURIE J. ROLLINS", pais:"USA", monto:30.86},
+        {fecha:"10/02/2026", awb:"7423437512", destino:"IQT/DEN", tienda:"ALLPAKA", destinatario:"SANDRA FOA", pais:"USA", monto:26.09},
+        {fecha:"11/02/2026", awb:"5694010011", destino:"IQT/AUS", tienda:"ALLPAKA", destinatario:"SAMUEL LEE", pais:"USA", monto:26.09},
+        {fecha:"13/02/2026", awb:"1398562163", destino:"IQT/BFI", tienda:"SONQOPERU", destinatario:"RYAN O'NEILL", pais:"USA", monto:26.09},
+        {fecha:"13/02/2026", awb:"1398594050", destino:"IQT/ABZ", tienda:"ALLPAKA", destinatario:"IOANA SOLTUZ", pais:"UK", monto:28.36},
+        {fecha:"13/02/2026", awb:"2515111535", destino:"IQT/RNH", tienda:"PERUALPAKITAS", destinatario:"LUCI ST CLAIR", pais:"USA", monto:26.27},
+        {fecha:"13/02/2026", awb:"5511787201", destino:"IQT/LYS", tienda:"SONQOPERU", destinatario:"BELINDA HUMEAU", pais:"FRANCE", monto:28.36},
+        {fecha:"13/02/2026", awb:"5511798736", destino:"IQT/BOS", tienda:"PERUALPAKITAS", destinatario:"JOSEPH LUCCHETTI", pais:"USA", monto:26.09},
+      ],
+      "F362-47726": [
+        {fecha:"01/02/2026", awb:"1016508360", destino:"IQT/ORD", tienda:"ALLPAKA", destinatario:"CATHERINE GOINS", pais:"USA", monto:23.34, tipo:"ADUANA"},
+      ],
+      "F362-47802": [
+        {fecha:"05/02/2026", awb:"5751232804", destino:"IQT/NWK", tienda:"PERUALPAKITAS", destinatario:"N ELLA SHAPIR", pais:"USA", monto:27.34, tipo:"ADUANA"},
+      ],
+      "F300-614195": [
+        {fecha:"13/02/2026", awb:"1398585860", destino:"IQT/STO", tienda:"PERUALPAKITAS", destinatario:"OLOF LUNDEN", pais:"SWEDEN", monto:28.36},
+        {fecha:"16/02/2026", awb:"5611713973", destino:"IQT/GRR", tienda:"KUZCOHANDMADE LLC", destinatario:"KARI SPECKMAN", pais:"USA", monto:103.16},
+        {fecha:"16/02/2026", awb:"5611758191", destino:"IQT/DUB", tienda:"ALLPAKA", destinatario:"JULIE DOLLMAN", pais:"IRELAND", monto:28.36},
+        {fecha:"16/02/2026", awb:"5611763091", destino:"IQT/DUS", tienda:"KINTUALPACA", destinatario:"STEFAN NEUNZIG", pais:"GERMANY", monto:75.16},
+        {fecha:"16/02/2026", awb:"5611770220", destino:"IQT/DCA", tienda:"PERUALPAKITAS", destinatario:"ALLISON ESQUEN-ROCA", pais:"USA", monto:26.27},
+        {fecha:"16/02/2026", awb:"6581872054", destino:"IQT/MEX", tienda:"PERUALPAKITAS", destinatario:"ADRIAN ESTRADA SELA", pais:"MEXICO", monto:35.92},
+        {fecha:"16/02/2026", awb:"7195468394", destino:"IQT/NWK", tienda:"SONQOPERU", destinatario:"ZOE WILD", pais:"USA", monto:26.46},
+        {fecha:"16/02/2026", awb:"8308610074", destino:"IQT/ELZ", tienda:"SONQOPERU", destinatario:"DAISY DAPLIN", pais:"USA", monto:26.46},
+        {fecha:"17/02/2026", awb:"7195620095", destino:"IQT/FRA", tienda:"HANDMADEALPACAPERU", destinatario:"HEINZ CHAOULI", pais:"GERMANY", monto:41.19},
+        {fecha:"18/02/2026", awb:"5706087236", destino:"IQT/NWK", tienda:"SONQOPERU", destinatario:"GM BRIGHT", pais:"USA", monto:25.73},
+      ],
+      "F300-615612": [
+        {fecha:"10/02/2026", awb:"8308602562", destino:"IQT/FFT", tienda:"AHRAPERUART", destinatario:"KAYLA MEADORS", pais:"USA", monto:26.27},
+        {fecha:"18/02/2026", awb:"1429301311", destino:"IQT/CBG", tienda:"INCAPERUSHOP", destinatario:"CHRISTINE MIDDLETON", pais:"UK", monto:28.36},
+      ],
+    };
+
+    document.getElementById("contenido").innerHTML = `
+      <div class="seccion-titulo">DETALLE POR PERSONA</div>
+      ${personas.map(p => {
+        const s = getSaldoPorPersona(p);
+        const mistiendas = tiendas.filter(([t, d]) => d === p).map(([t]) => t);
+        const misPagos = pagos.filter(pg => pg.persona === p);
+
+        // Facturas y envios de esta persona
+        const misEnvios = [];
+        for (const [factNum, envios] of Object.entries(ENVIOS)) {
+          const factura = facturas.find(f => f.numero === factNum);
+          const enviosFiltrados = envios.filter(e => mistiendas.includes(e.tienda));
+          if (enviosFiltrados.length > 0) {
+            misEnvios.push({ factNum, factura, envios: enviosFiltrados });
+          }
+        }
+
+        return `
+        <div class="persona-detalle-card">
+          <div class="persona-detalle-header" style="border-left:4px solid ${COLORES[p]}" onclick="togglePersona('${p}')" style="cursor:pointer">
+            <div>
+              <span class="persona-nombre-lg">${p}</span>
+              <div class="tiendas-tags">${mistiendas.map(t=>`<span class="tienda-tag">${t}</span>`).join("")}</div>
+            </div>
+            <div class="persona-nums">
+              <div class="num-item"><span class="num-label">DEUDA</span><span class="num-val rojo">$${s.deuda.toFixed(2)}</span></div>
+              <div class="num-item"><span class="num-label">PAGADO</span><span class="num-val verde">$${s.pagado.toFixed(2)}</span></div>
+              <div class="num-item"><span class="num-label">SALDO</span><span class="num-val">${s.saldo>0?"$"+s.saldo.toFixed(2):"✅ AL DÍA"}</span></div>
+            </div>
+            <div style="display:flex;gap:0.75rem;align-items:center">
+              <button class="btn-pagar" style="background:${COLORES[p]}" onclick="event.stopPropagation();abrirModalPago('${p}')">PAGAR</button>
+              <span class="toggle-icon" id="icon-${p}">▼</span>
+            </div>
+          </div>
+
+          <div id="detalle-${p}" class="persona-envios-wrap" style="display:none">
+            ${misEnvios.map(({factNum, factura, envios}) => `
+              <div class="factura-envios-bloque">
+                <div class="factura-envios-header">
+                  <span class="mono" style="font-weight:700">${factNum}</span>
+                  <span class="badge-estado badge-${factura?.estado||'PENDIENTE'}">${factura?.estado||'?'}</span>
+                  <span style="color:var(--muted);font-size:0.75rem">${factura?.fecha||''} → vence ${factura?.vencimiento||''}</span>
+                  <span class="rojo mono" style="margin-left:auto">$${envios.reduce((s,e)=>s+e.monto,0).toFixed(2)}</span>
+                </div>
+                <table class="tabla-envios">
+                  <thead>
+                    <tr><th>FECHA</th><th>AWB</th><th>TIENDA</th><th>DESTINATARIO</th><th>DESTINO</th><th>MONTO</th></tr>
+                  </thead>
+                  <tbody>
+                    ${envios.map(e => `
+                      <tr>
+                        <td class="mono" style="font-size:0.75rem">${e.fecha}</td>
+                        <td class="mono" style="color:var(--accent);font-size:0.75rem">${e.awb}</td>
+                        <td><span class="tienda-tag">${e.tienda}</span></td>
+                        <td style="font-size:0.78rem">${e.destinatario}</td>
+                        <td style="font-size:0.75rem;color:var(--muted)">${e.pais}</td>
+                        <td class="mono verde" style="font-size:0.78rem">$${e.monto.toFixed(2)}${e.tipo?" 🛃":""}</td>
+                      </tr>
+                    `).join("")}
+                  </tbody>
+                </table>
+              </div>
+            `).join("")}
+
+            ${misPagos.length > 0 ? `
+            <div class="pagos-mini">
+              <div class="pagos-mini-titulo">PAGOS REGISTRADOS</div>
+              ${misPagos.map(pg => `
+                <div class="pago-mini-item">
+                  <span>${pg.fecha}</span>
+                  <span>${pg.concepto || "Abono"}</span>
+                  <span class="verde">$${pg.monto.toFixed(2)}</span>
+                  ${pg.voucher ? `<span style="color:var(--muted);font-size:0.72rem">📎 ${pg.voucher}</span>` : ""}
+                </div>
+              `).join("")}
+            </div>` : ""}
+          </div>
+        </div>`
+      }).join("")}
+    `;
+  }
+
+  window.togglePersona = function(p) {
+    const el = document.getElementById("detalle-"+p);
+    const icon = document.getElementById("icon-"+p);
+    if (el.style.display === "none") {
+      el.style.display = "block";
+      icon.textContent = "▲";
+    } else {
+      el.style.display = "none";
+      icon.textContent = "▼";
+    }
+  }
+
+
+  // ─── DATOS ENVÍOS ──────────────────────────────────────────────
+  const TODOS_ENVIOS = [
+    // F300-611044
+    {fecha:"28/01/2026", awb:"1636792275", ruta:"IQT/TRS", tienda:"PERUALPAKITAS", destinatario:"BARBARA ANTONINI", pais:"ITALY", cotizado:null, facturado:28.59, factura:"F300-611044"},
+    {fecha:"29/01/2026", awb:"4184129622", ruta:"IQT/SLC", tienda:"KUZCOHANDMADE LLC", destinatario:"@PIECE AT PIECE MISSOULA", pais:"USA", cotizado:null, facturado:115.13, factura:"F300-611044"},
+    {fecha:"30/01/2026", awb:"1016512921", ruta:"IQT/YYC", tienda:"ALLPAKA", destinatario:"MOLLY THORN-DANEHY", pais:"CANADA", cotizado:null, facturado:29.14, factura:"F300-611044"},
+    {fecha:"02/02/2026", awb:"1268591273", ruta:"IQT/IAH", tienda:"INCAPERUSHOP", destinatario:"ELBA PARRA", pais:"USA", cotizado:null, facturado:28.66, factura:"F300-611044"},
+    {fecha:"02/02/2026", awb:"1268593524", ruta:"IQT/DCA", tienda:"KINTUPERU", destinatario:"NATALIE FILZEN", pais:"USA", cotizado:null, facturado:37.49, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"1138238065", ruta:"IQT/NUQ", tienda:"SONQOPERU", destinatario:"BRIGITTE BOLANOS", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"1138242033", ruta:"IQT/PDX", tienda:"SONQOPERU", destinatario:"DELORES DEMARINIS", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"1298132496", ruta:"IQT/LNZ", tienda:"SONQOPERU", destinatario:"ROSWITHA BAMMER", pais:"AUSTRIA", cotizado:null, facturado:28.36, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"5751222201", ruta:"IQT/SLC", tienda:"ALLPAKA", destinatario:"ALEXANDER SEREBRYAKOV", pais:"USA", cotizado:null, facturado:35.30, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"5751232804", ruta:"IQT/NWK", tienda:"PERUALPAKITAS", destinatario:"N ELLA SHAPIR", pais:"USA", cotizado:null, facturado:28.66, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"5751249044", ruta:"IQT/COP", tienda:"PERUALPAKITAS", destinatario:"DIANE WASHINGTON", pais:"USA", cotizado:null, facturado:30.86, factura:"F300-611044"},
+    {fecha:"03/02/2026", awb:"5751256770", ruta:"IQT/VNY", tienda:"ALLPAKA", destinatario:"JOSEPH KEARNEY", pais:"USA", cotizado:null, facturado:28.66, factura:"F300-611044"},
+    {fecha:"04/02/2026", awb:"1195887464", ruta:"IQT/ELZ", tienda:"KINTUPERU", destinatario:"DAISY DAPLIN", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-611044"},
+    {fecha:"04/02/2026", awb:"7739217802", ruta:"IQT/STR", tienda:"ALLPAKA", destinatario:"ERICH HINDERER", pais:"GERMANY", cotizado:null, facturado:28.36, factura:"F300-611044"},
+    {fecha:"04/02/2026", awb:"7739228851", ruta:"IQT/BFI", tienda:"AHRAPERUART", destinatario:"LESLIE WALLACE", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-611044"},
+    {fecha:"05/02/2026", awb:"3507870951", ruta:"IQT/RTM", tienda:"PERUALPAKITAS", destinatario:"DEBBIE GERHARTS", pais:"NETHERLANDS", cotizado:null, facturado:28.36, factura:"F300-611044"},
+    {fecha:"05/02/2026", awb:"7012779745", ruta:"IQT/LGW", tienda:"PERUALPAKITAS", destinatario:"SAM REEKIE", pais:"UK", cotizado:null, facturado:28.36, factura:"F300-611044"},
+    {fecha:"06/02/2026", awb:"7856047846", ruta:"IQT/BSL", tienda:"KINTUPERU", destinatario:"MONIKA ITEN", pais:"SWITZERLAND", cotizado:null, facturado:55.70, factura:"F300-611044"},
+    {fecha:"06/02/2026", awb:"7856057580", ruta:"IQT/DCA", tienda:"KINTUPERU", destinatario:"ALLISON ESQUEN-ROCA", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-611044"},
+    {fecha:"06/02/2026", awb:"9641084261", ruta:"IQT/SFO", tienda:"KINTUALPACA", destinatario:"HEATHER DEWOLF", pais:"USA", cotizado:null, facturado:26.46, factura:"F300-611044"},
+    // F300-612780
+    {fecha:"29/01/2026", awb:"4184164471", ruta:"IQT/DCA", tienda:"KINTUPERU", destinatario:"NATALIE FILZEN", pais:"USA", cotizado:null, facturado:35.59, factura:"F300-612780"},
+    {fecha:"06/02/2026", awb:"5751395930", ruta:"IQT/BNE", tienda:"HANDMADEALPACAPERU", destinatario:"ALYSE PIPPARD", pais:"AUSTRALIA", cotizado:null, facturado:105.06, factura:"F300-612780"},
+    {fecha:"09/02/2026", awb:"1187331865", ruta:"IQT/YHM", tienda:"HANDMADEALPACAPERU", destinatario:"TONY NUCCITELLI", pais:"CANADA", cotizado:null, facturado:28.72, factura:"F300-612780"},
+    {fecha:"09/02/2026", awb:"3793309170", ruta:"IQT/FRA", tienda:"PERUALPAKITAS", destinatario:"BIANCA SHAH", pais:"GERMANY", cotizado:null, facturado:28.36, factura:"F300-612780"},
+    {fecha:"09/02/2026", awb:"3793324706", ruta:"IQT/EIN", tienda:"KINTUALPACA", destinatario:"BEPPIE VERDUYN", pais:"NETHERLANDS", cotizado:null, facturado:63.19, factura:"F300-612780"},
+    {fecha:"09/02/2026", awb:"6694301972", ruta:"IQT/BOS", tienda:"SONQOPERU", destinatario:"TAMBER WOODWORTH", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-612780"},
+    {fecha:"09/02/2026", awb:"6694307826", ruta:"IQT/ZRH", tienda:"SONQOPERU", destinatario:"SANDRA BAUMLI", pais:"SWITZERLAND", cotizado:null, facturado:28.36, factura:"F300-612780"},
+    {fecha:"10/02/2026", awb:"3331769840", ruta:"IQT/TTN", tienda:"PERUALPAKITAS", destinatario:"MIKE VILLARINO", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-612780"},
+    {fecha:"10/02/2026", awb:"3331783545", ruta:"IQT/BOS", tienda:"ALLPAKA", destinatario:"LAURIE J. ROLLINS", pais:"USA", cotizado:null, facturado:30.86, factura:"F300-612780"},
+    {fecha:"10/02/2026", awb:"7423437512", ruta:"IQT/DEN", tienda:"ALLPAKA", destinatario:"SANDRA FOA", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-612780"},
+    {fecha:"11/02/2026", awb:"5694010011", ruta:"IQT/AUS", tienda:"ALLPAKA", destinatario:"SAMUEL LEE", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-612780"},
+    {fecha:"13/02/2026", awb:"1398562163", ruta:"IQT/BFI", tienda:"SONQOPERU", destinatario:"RYAN O'NEILL", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-612780"},
+    {fecha:"13/02/2026", awb:"1398594050", ruta:"IQT/ABZ", tienda:"ALLPAKA", destinatario:"IOANA SOLTUZ", pais:"UK", cotizado:null, facturado:28.36, factura:"F300-612780"},
+    {fecha:"13/02/2026", awb:"2515111535", ruta:"IQT/RNH", tienda:"PERUALPAKITAS", destinatario:"LUCI ST CLAIR", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-612780"},
+    {fecha:"13/02/2026", awb:"5511787201", ruta:"IQT/LYS", tienda:"SONQOPERU", destinatario:"BELINDA HUMEAU", pais:"FRANCE", cotizado:null, facturado:28.36, factura:"F300-612780"},
+    {fecha:"13/02/2026", awb:"5511798736", ruta:"IQT/BOS", tienda:"PERUALPAKITAS", destinatario:"JOSEPH LUCCHETTI", pais:"USA", cotizado:null, facturado:26.09, factura:"F300-612780"},
+    // F362-47726
+    {fecha:"01/02/2026", awb:"1016508360", ruta:"IQT/ORD", tienda:"ALLPAKA", destinatario:"CATHERINE GOINS", pais:"USA", cotizado:null, facturado:23.34, factura:"F362-47726", tipo:"ADUANA"},
+    // F362-47802
+    {fecha:"05/02/2026", awb:"5751232804", ruta:"IQT/NWK", tienda:"PERUALPAKITAS", destinatario:"N ELLA SHAPIR", pais:"USA", cotizado:null, facturado:27.34, factura:"F362-47802", tipo:"ADUANA"},
+    // F300-614195
+    {fecha:"13/02/2026", awb:"1398585860", ruta:"IQT/STO", tienda:"PERUALPAKITAS", destinatario:"OLOF LUNDEN", pais:"SWEDEN", cotizado:null, facturado:28.36, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"5611713973", ruta:"IQT/GRR", tienda:"KUZCOHANDMADE LLC", destinatario:"KARI SPECKMAN", pais:"USA", cotizado:null, facturado:103.16, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"5611758191", ruta:"IQT/DUB", tienda:"ALLPAKA", destinatario:"JULIE DOLLMAN", pais:"IRELAND", cotizado:null, facturado:28.36, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"5611763091", ruta:"IQT/DUS", tienda:"KINTUALPACA", destinatario:"STEFAN NEUNZIG", pais:"GERMANY", cotizado:null, facturado:75.16, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"5611770220", ruta:"IQT/DCA", tienda:"PERUALPAKITAS", destinatario:"ALLISON ESQUEN-ROCA", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"6581872054", ruta:"IQT/MEX", tienda:"PERUALPAKITAS", destinatario:"ADRIAN ESTRADA SELA", pais:"MEXICO", cotizado:null, facturado:35.92, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"7195468394", ruta:"IQT/NWK", tienda:"SONQOPERU", destinatario:"ZOE WILD", pais:"USA", cotizado:null, facturado:26.46, factura:"F300-614195"},
+    {fecha:"16/02/2026", awb:"8308610074", ruta:"IQT/ELZ", tienda:"SONQOPERU", destinatario:"DAISY DAPLIN", pais:"USA", cotizado:null, facturado:26.46, factura:"F300-614195"},
+    {fecha:"17/02/2026", awb:"7195620095", ruta:"IQT/FRA", tienda:"HANDMADEALPACAPERU", destinatario:"HEINZ CHAOULI", pais:"GERMANY", cotizado:null, facturado:41.19, factura:"F300-614195"},
+    {fecha:"18/02/2026", awb:"5706087236", ruta:"IQT/NWK", tienda:"SONQOPERU", destinatario:"GM BRIGHT", pais:"USA", cotizado:null, facturado:25.73, factura:"F300-614195"},
+    // F300-615612
+    {fecha:"10/02/2026", awb:"8308602562", ruta:"IQT/FFT", tienda:"AHRAPERUART", destinatario:"KAYLA MEADORS", pais:"USA", cotizado:null, facturado:26.27, factura:"F300-615612"},
+    {fecha:"18/02/2026", awb:"1429301311", ruta:"IQT/CBG", tienda:"INCAPERUSHOP", destinatario:"CHRISTINE MIDDLETON", pais:"UK", cotizado:null, facturado:28.36, factura:"F300-615612"},
+  ];
+
+  window._goE = function() { irA("envios"); };
+
+  function renderEnvios() {
+    var busqueda = (document.getElementById("busq-envio") ? document.getElementById("busq-envio").value : "").toLowerCase();
+    var filtroTienda = document.getElementById("filtro-tienda-envio") ? document.getElementById("filtro-tienda-envio").value : "TODAS";
+    var filtroFactura = document.getElementById("filtro-factura-envio") ? document.getElementById("filtro-factura-envio").value : "TODAS";
+    var filtroDiff = document.getElementById("filtro-diff-envio") ? document.getElementById("filtro-diff-envio").value : "TODOS";
+    var filtroDueno = document.getElementById("filtro-dueno-envio") ? document.getElementById("filtro-dueno-envio").value : "TODOS";
+
+    // Cruzar TODOS_ENVIOS (facturados) con ENVIOS_GENERADOS (cotizados del portal)
+    var enviosUnificados = TODOS_ENVIOS.map(function(e) {
+      var gen = null;
+      for (var i=0; i<ENVIOS_GENERADOS.length; i++) {
+        if (ENVIOS_GENERADOS[i].awb === e.awb) { gen = ENVIOS_GENERADOS[i]; break; }
+      }
+      var cotizado = e.cotizado || (gen ? gen.cotizado : null);
+      var diff = (cotizado && cotizado > 0) ? +(e.facturado - cotizado).toFixed(2) : null;
+      return Object.assign({}, e, {
+        cotizado: cotizado,
+        diff: diff,
+        dueno: DUENOS[e.tienda] || "?"
+      });
+    });
+
+    // Filtros
+    var filtrados = enviosUnificados.filter(function(e) {
+      if (busqueda && e.destinatario.toLowerCase().indexOf(busqueda)<0 && e.awb.indexOf(busqueda)<0 && e.tienda.toLowerCase().indexOf(busqueda)<0) return false;
+      if (filtroTienda !== "TODAS" && e.tienda !== filtroTienda) return false;
+      if (filtroFactura !== "TODAS" && e.factura !== filtroFactura) return false;
+      if (filtroDueno !== "TODOS" && e.dueno !== filtroDueno) return false;
+      if (filtroDiff === "CON_DIFF" && !(e.diff !== null && e.diff !== 0)) return false;
+      if (filtroDiff === "SIN_COT" && e.cotizado !== null) return false;
+      return true;
+    });
+
+    // Estadísticas
+    var totalFact = filtrados.reduce(function(s,e){ return s+e.facturado; }, 0);
+    var totalCot = filtrados.reduce(function(s,e){ return s+(e.cotizado||0); }, 0);
+    var totalDiff = filtrados.reduce(function(s,e){ return s+(e.diff||0); }, 0);
+    var conDiff = filtrados.filter(function(e){ return e.diff !== null && e.diff > 0; }).length;
+
+    var tiendas = [...new Set(TODOS_ENVIOS.map(function(e){ return e.tienda; }))].sort();
+    var factNums = [...new Set(TODOS_ENVIOS.map(function(e){ return e.factura; }))].sort();
+    var DUENOS_LIST = ["TODOS","RONALD","ELY","NANCY","CRIS","RONI"];
+
+    var optsTienda = tiendas.map(function(t){ return "<option value=\""+t+"\"" + (filtroTienda===t?" selected":"") + ">"+t+"</option>"; }).join("");
+    var optsFact = factNums.map(function(f){ return "<option value=\""+f+"\"" + (filtroFactura===f?" selected":"") + ">"+f+"</option>"; }).join("");
+    var optsDueno = DUENOS_LIST.map(function(d){ return "<option value=\""+d+"\"" + (filtroDueno===d?" selected":"") + ">"+d+"</option>"; }).join("");
+
+    // Filas
+    var filasHTML = "";
+    if (filtrados.length === 0) {
+      filasHTML = "<tr><td colspan=\"10\" style=\"text-align:center;color:var(--muted);padding:2rem\">Sin resultados</td></tr>";
+    } else {
+      filtrados.forEach(function(e) {
+        var color = COLORES[e.dueno] || "#888";
+        var tieneDiff = e.diff !== null && e.diff !== 0;
+        var rowBg = (e.diff !== null && e.diff > 0) ? "background:rgba(255,100,100,0.06);" : "";
+
+        // Celda cotizado
+        var cotHTML;
+        if (e.cotizado) {
+          cotHTML = "<span style=\"color:var(--amarillo)\">$"+e.cotizado.toFixed(2)+"</span>";
+        } else {
+          cotHTML = "<span ondblclick=\"editarCotizado('"+e.awb+"',0)\" style=\"cursor:pointer;color:#555;font-size:0.7rem\" title=\"Doble click para ingresar cotizado\">+ ingresar</span>";
+        }
+
+        // Celda ajuste
+        var ajusteHTML;
+        if (e.diff === null) {
+          ajusteHTML = "<span style=\"color:#444;font-size:0.72rem\">sin dato</span>";
+        } else if (e.diff === 0) {
+          ajusteHTML = "<span style=\"color:var(--verde)\">✓ igual</span>";
+        } else if (e.diff > 0) {
+          ajusteHTML = "<span style=\"color:var(--rojo);font-weight:700\">▲ +$"+e.diff.toFixed(2)+"</span>";
+        } else {
+          ajusteHTML = "<span style=\"color:var(--verde)\">▼ $"+e.diff.toFixed(2)+"</span>";
+        }
+
+        filasHTML += "<tr style=\""+rowBg+"\">";
+        filasHTML += "<td class=\"mono\" style=\"font-size:0.73rem\">"+e.fecha+"</td>";
+        var eventoHTML = e.ultimoEvento
+          ? "<span style=\"font-size:0.72rem;color:var(--text)\">"+e.ultimoEvento.substring(0,50)+(e.ultimoEvento.length>50?"...":"")+"</span>"
+          : "<span style=\"color:#444;font-size:0.7rem\">—</span>";
+        var syncHTML = e.ultimaActualizacion
+          ? "<span style=\"font-size:0.72rem;color:var(--muted)\">"+e.ultimaActualizacion+"</span>"
+          : "<span style=\"color:#444;font-size:0.7rem\">—</span>";
+        filasHTML += "<td>"+eventoHTML+"</td>";
+        filasHTML += "<td>"+syncHTML+"</td>";
+        filasHTML += "<td class=\"mono\" style=\"color:var(--accent);font-size:0.73rem\">"+e.awb+"</td>";
+        filasHTML += "<td><span class=\"tienda-tag\" style=\"border-color:"+color+"55;color:"+color+"\">"+e.tienda+"</span></td>";
+        filasHTML += "<td style=\"font-size:0.8rem\">"+e.destinatario+(e.tipo==="ADUANA"?" 🛃":"")+"</td>";
+        filasHTML += "<td style=\"font-size:0.73rem;color:var(--muted)\">"+e.pais+"</td>";
+        filasHTML += "<td class=\"mono\" style=\"font-size:0.72rem;color:var(--muted)\">"+e.factura+"</td>";
+        filasHTML += "<td class=\"mono\" style=\"font-size:0.82rem\">"+cotHTML+"</td>";
+        filasHTML += "<td class=\"mono verde\" style=\"font-size:0.82rem;font-weight:700\">$"+e.facturado.toFixed(2)+"</td>";
+        filasHTML += "<td class=\"mono\">"+ajusteHTML+"</td>";
+        filasHTML += "<td style=\"font-weight:700;font-size:0.78rem;color:"+color+"\">"+e.dueno+"</td>";
+        filasHTML += "</tr>";
+      });
+    }
+
+    // Barra resumen superior
+    var resumenHTML = "";
+    resumenHTML += "<div class=\"cards-top\" style=\"margin-bottom:1.25rem\">";
+    resumenHTML += "<div class=\"card-stat\"><div class=\"stat-label\">TOTAL FACTURADO</div><div class=\"stat-valor rojo\">$"+totalFact.toFixed(2)+"</div><div class=\"stat-sub\">"+filtrados.length+" envios</div></div>";
+    resumenHTML += "<div class=\"card-stat\"><div class=\"stat-label\">TOTAL COTIZADO</div><div class=\"stat-valor\" style=\"color:var(--amarillo)\">$"+totalCot.toFixed(2)+"</div><div class=\"stat-sub\">suma de cotizados disponibles</div></div>";
+    resumenHTML += "<div class=\"card-stat\" style=\"border-top:3px solid "+(totalDiff>0?"var(--rojo)":"var(--verde)")+"\"><div class=\"stat-label\">DIFERENCIA TOTAL</div><div class=\"stat-valor\" style=\"color:"+(totalDiff>0?"var(--rojo)":"var(--verde)")+"\">$"+totalDiff.toFixed(2)+"</div><div class=\"stat-sub\">" + conDiff + " envios con cobro mayor</div></div>";
+    resumenHTML += "</div>";
+
+    var html = "";
+    html += "<div class=\"seccion-titulo\">ENVIOS — COTIZADO vs FACTURADO</div>";
+    html += resumenHTML;
+    html += "<div class=\"filtros-bar\" style=\"flex-wrap:wrap\">";
+    html += "<div class=\"filtro-grupo\" style=\"flex:1;min-width:180px\"><label>BUSCAR</label><input type=\"text\" id=\"busq-envio\" placeholder=\"Destinatario, AWB, tienda...\" value=\""+busqueda+"\" oninput=\"window._goE()\"></div>";
+    html += "<div class=\"filtro-grupo\"><label>PERSONA</label><select id=\"filtro-dueno-envio\" onchange=\"window._goE()\">"+optsDueno+"</select></div>";
+    html += "<div class=\"filtro-grupo\"><label>TIENDA</label><select id=\"filtro-tienda-envio\" onchange=\"window._goE()\"><option value=\"TODAS\">TODAS</option>"+optsTienda+"</select></div>";
+    html += "<div class=\"filtro-grupo\"><label>FACTURA</label><select id=\"filtro-factura-envio\" onchange=\"window._goE()\"><option value=\"TODAS\">TODAS</option>"+optsFact+"</select></div>";
+    html += "<div class=\"filtro-grupo\"><label>DIFERENCIA</label><select id=\"filtro-diff-envio\" onchange=\"window._goE()\"><option value=\"TODOS\">TODOS</option><option value=\"CON_DIFF\" "+(filtroDiff==="CON_DIFF"?"selected":"")+">Solo con diferencia</option><option value=\"SIN_COT\" "+(filtroDiff==="SIN_COT"?"selected":"")+">Sin cotizado</option></select></div>";
+    html += "</div>";
+    html += "<div class=\"tabla-wrap\"><table class=\"tabla\"><thead><tr>";
+    html += "<th>FECHA</th><th>AWB</th><th>TIENDA</th><th>DESTINATARIO</th><th>PAIS</th><th>FACTURA</th>";
+    html += "<th style=\"color:var(--amarillo)\">COTIZADO</th><th style=\"color:var(--verde)\">FACTURADO</th>";
+    html += "<th>DIFERENCIA</th><th>PERSONA</th>";
+    html += "</tr></thead><tbody>"+filasHTML+"</tbody></table></div>";
+    html += "<div style=\"margin-top:0.75rem;padding:0.75rem 1rem;background:var(--surface);border-left:3px solid var(--rojo);border-radius:6px;font-size:0.76rem;color:var(--muted)\">";
+    html += "<strong style=\"color:var(--text)\">DIFERENCIA:</strong> ▲ Rojo = DHL cobró MAS de lo cotizado &nbsp;|&nbsp; ✓ Verde = igual &nbsp;|&nbsp; Doble click en COTIZADO para ingresar el precio si falta.";
+    html += "</div>";
+    document.getElementById("contenido").innerHTML = html;
+  }
+
+  window.editarCotizado = async function(awb, valorActual) {
+    const nuevo = prompt(`AWB ${awb}\n\n¿Cuál fue el precio COTIZADO al generar el envío?`, valorActual || "");
+    if (nuevo === null || nuevo === "") return;
+    const val = parseFloat(nuevo);
+    if (isNaN(val) || val <= 0) { alert("Ingresa un número válido"); return; }
+    // Guardar en Firebase colección cotizados
+    const { setDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js");
+    await setDoc(doc(db, "cotizados", awb), { awb, cotizado: val, actualizadoEn: new Date().toISOString() });
+    // Actualizar en memoria
+    const envio = TODOS_ENVIOS.find(e => e.awb === awb);
+    if (envio) envio.cotizado = val;
+    mostrarNotificacion(`✅ Cotizado guardado: $${val.toFixed(2)}`);
+    irA("envios");
+  }
+
+
+  // ─── ENVÍOS GENERADOS (desde portal DHL) ──────────────────────
+  const ENVIOS_GENERADOS = [
+    {awb:"1385772964",estado:"En transito",tienda:"KINTUPERU",dueno:"ELY",destinatario:"Magali Heck",ciudad:"ROLLE",pais:"Switzerland",fecha:"Febrero 26, 2026",cotizado:33.46,peso:0.24},
+    {awb:"4221970093",estado:"En transito",tienda:"INCAPERUSHOP",dueno:"ELY",destinatario:"Christine Middleton",ciudad:"NORWICH",pais:"United Kingdom",fecha:"Febrero 26, 2026",cotizado:90.93,peso:0.428},
+    {awb:"4221963911",estado:"En transito",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"Evelin Clausen",ciudad:"LENGGRIES",pais:"Germany",fecha:"Febrero 25, 2026",cotizado:90.93,peso:0.494},
+    {awb:"5857971825",estado:"En transito",tienda:"AHRAPERUART",dueno:"RONALD",destinatario:"giancarlo ferrara",ciudad:"COMO",pais:"Italy",fecha:"Febrero 25, 2026",cotizado:33.46,peso:0.608},
+    {awb:"5011199631",estado:"En transito",tienda:"KINTUALPACA",dueno:"NANCY",destinatario:"Tanja Roisch",ciudad:"HAMBURG",pais:"Germany",fecha:"Febrero 25, 2026",cotizado:33.46,peso:0.434},
+    {awb:"5011192421",estado:"En transito",tienda:"KINTUALPACA",dueno:"NANCY",destinatario:"Alexis Pagdin",ciudad:"WARRINGTON",pais:"United Kingdom",fecha:"Febrero 25, 2026",cotizado:38.52,peso:0.5},
+    {awb:"5011149463",estado:"En transito",tienda:"AHRAPERUART",dueno:"RONALD",destinatario:"marina simard",ciudad:"QUEBEC",pais:"Canada",fecha:"Febrero 25, 2026",cotizado:38.52,peso:0.5},
+    {awb:"5011134822",estado:"Entregado",tienda:"ALLPAKA",dueno:"RONALD",destinatario:"MUNAI BO corp / Melissa Lara",ciudad:"DORAL",pais:"United States of America",fecha:"Febrero 25, 2026",cotizado:463.41,peso:42.04},
+    {awb:"2332599415",estado:"En transito",tienda:"AHRAPERUART",dueno:"RONALD",destinatario:"marina simard",ciudad:"QUEBEC",pais:"Canada",fecha:"Febrero 18, 2026",cotizado:30.36,peso:0.54},
+    {awb:"6328132381",estado:"En transito",tienda:"KINTUPERU",dueno:"ELY",destinatario:"Allison Esquen-Roca",ciudad:"VIRGINIA",pais:"United States of America",fecha:"Febrero 18, 2026",cotizado:30.99,peso:0.5},
+    {awb:"4184164471",estado:"En transito",tienda:"KINTUPERU",dueno:"ELY",destinatario:"Natalie Filzen",ciudad:"ARLINGTON",pais:"United States of America",fecha:"Enero 29, 2026",cotizado:39.34,peso:1.7},
+    {awb:"8308602562",estado:"En transito",tienda:"KINTUALPACA",dueno:"NANCY",destinatario:"beppie Verduyn",ciudad:"BRESKENS",pais:"Netherlands",fecha:"Febrero 18, 2026",cotizado:43.55,peso:0.5},
+    // Entregados (para historial completo)
+    {awb:"1429301311",estado:"Entregado",tienda:"INCAPERUSHOP",dueno:"ELY",destinatario:"Christine Middleton",ciudad:"NORWICH",pais:"United Kingdom",fecha:"Febrero 17, 2026",cotizado:38.52,peso:0.5},
+    {awb:"5611770220",estado:"Entregado",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"Allison Esquen-Roca",ciudad:"ALEXANDRIA",pais:"United States of America",fecha:"Febrero 16, 2026",cotizado:55.64,peso:0.45},
+    {awb:"5611763091",estado:"Entregado",tienda:"KINTUALPACA",dueno:"NANCY",destinatario:"Stefan Neunzig",ciudad:"DUESSELDORF",pais:"Germany",fecha:"Febrero 16, 2026",cotizado:33.46,peso:0.858},
+    {awb:"5611758191",estado:"Entregado",tienda:"ALLPAKA",dueno:"RONALD",destinatario:"Julie Dollman",ciudad:"GALBALLY",pais:"Ireland",fecha:"Febrero 16, 2026",cotizado:33.46,peso:0.5},
+    {awb:"1016512921",estado:"Entregado",tienda:"ALLPAKA",dueno:"RONALD",destinatario:"Molly Thorn-Danehy",ciudad:"CALGARY",pais:"Canada",fecha:"Enero 30, 2026",cotizado:34.10,peso:0.5},
+    {awb:"1016508360",estado:"Entregado",tienda:"ALLPAKA",dueno:"RONALD",destinatario:"Catherine Goins",ciudad:"CHICAGO",pais:"United States of America",fecha:"Enero 30, 2026",cotizado:30.78,peso:0.509},
+    {awb:"1636792275",estado:"Entregado",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"barbara antonini",ciudad:"TRIESTE",pais:"Italy",fecha:"Enero 28, 2026",cotizado:34.38,peso:0.9},
+    {awb:"6285453215",estado:"Entregado",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"Lily Hayhurst",ciudad:"BRIDGEPORT",pais:"United States of America",fecha:"Enero 28, 2026",cotizado:33.73,peso:1.5},
+    {awb:"6285412965",estado:"Entregado",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"Michele Lodovini",ciudad:"SANT EGIDIO",pais:"Italy",fecha:"Enero 28, 2026",cotizado:33.73,peso:0.5},
+    {awb:"6285389924",estado:"Entregado",tienda:"ALLPAKA",dueno:"RONALD",destinatario:"Julia Zigann",ciudad:"MAGDEBURG",pais:"Germany",fecha:"Enero 28, 2026",cotizado:33.73,peso:0.4},
+    {awb:"4184164471",estado:"Entregado",tienda:"KINTUPERU",dueno:"ELY",destinatario:"Natalie Filzen",ciudad:"ARLINGTON",pais:"United States of America",fecha:"Enero 29, 2026",cotizado:39.34,peso:1.7},
+    {awb:"3405306026",estado:"Entregado",tienda:"KINTUPERU",dueno:"ELY",destinatario:"Samela St. Pierre",ciudad:"FRAMINGHAM",pais:"United States of America",fecha:"Enero 29, 2026",cotizado:31.47,peso:0.5},
+    // Cancelados
+    {awb:"5857978840",estado:"Cancelado",tienda:"PERUALPAKITAS",dueno:"RONALD",destinatario:"Evelin Clausen",ciudad:"LENGGRIES",pais:"Germany",fecha:"Febrero 25, 2026",cotizado:33.46,peso:0.494},
+  ];
+
+  function renderTransito() {
+    var busq = (document.getElementById("busq-transito") ? document.getElementById("busq-transito").value : "").toLowerCase();
+    var filtroEstado = document.getElementById("filtro-est-transito") ? document.getElementById("filtro-est-transito").value : "PENDIENTES";
+    var filtroDueno = document.getElementById("filtro-dueno-transito") ? document.getElementById("filtro-dueno-transito").value : "TODOS";
+
+    // Pendientes = En transito + Entregados que AUN no aparecen en ninguna factura
+    var awbsFacturados = {};
+    TODOS_ENVIOS.forEach(function(e){ awbsFacturados[e.awb] = true; });
+
+    var lista = ENVIOS_GENERADOS.filter(function(e) {
+      var esPendFact = !awbsFacturados[e.awb]; // no está en ninguna factura aún
+      if (filtroEstado === "PENDIENTES") return esPendFact && e.estado !== "Cancelado";
+      if (filtroEstado === "En transito") return e.estado === "En transito";
+      if (filtroEstado === "Entregado") return e.estado === "Entregado";
+      if (filtroEstado === "Cancelado") return e.estado === "Cancelado";
+      return true; // TODOS
+    });
+
+    if (filtroDueno !== "TODOS") lista = lista.filter(function(e){ return e.dueno === filtroDueno; });
+    if (busq) lista = lista.filter(function(e){
+      return e.destinatario.toLowerCase().indexOf(busq)>=0 || e.awb.indexOf(busq)>=0 || e.tienda.toLowerCase().indexOf(busq)>=0;
+    });
+
+    // Agrupar pendientes por persona para cards
+    var pendientes = ENVIOS_GENERADOS.filter(function(e){ return !awbsFacturados[e.awb] && e.estado !== "Cancelado"; });
+    var porPersona = {};
+    pendientes.forEach(function(e) {
+      if (!porPersona[e.dueno]) porPersona[e.dueno] = [];
+      porPersona[e.dueno].push(e);
+    });
+
+    var totalCot = lista.reduce(function(s,e){ return s+(e.cotizado||0); }, 0);
+    var DUENOS_LIST = ["TODOS","RONALD","ELY","NANCY","CRIS","RONI"];
+    var ESTADOS_LIST = [
+      {v:"PENDIENTES", l:"⚠️ Pendientes de facturar"},
+      {v:"En transito", l:"En tránsito"},
+      {v:"Entregado", l:"Entregado"},
+      {v:"Cancelado", l:"Cancelado"},
+      {v:"TODOS", l:"Todos"}
+    ];
+
+    // Cards por persona
+    var cardsHTML = "";
+    Object.keys(porPersona).forEach(function(p) {
+      var envs = porPersona[p];
+      var tot = envs.reduce(function(s,e){ return s+(e.cotizado||0); },0);
+      var enT = envs.filter(function(e){ return e.estado==="En transito"; }).length;
+      var entreg = envs.filter(function(e){ return e.estado==="Entregado"; }).length;
+      cardsHTML += "<div class=\"card-stat\" style=\"border-top:3px solid "+(COLORES[p]||"#888")+";\">";
+      cardsHTML += "<div class=\"stat-label\">"+p+"</div>";
+      cardsHTML += "<div class=\"stat-valor\" style=\"color:"+(COLORES[p]||"#888")+"\">"+envs.length+" pendientes</div>";
+      cardsHTML += "<div class=\"stat-sub\">🚚 "+enT+" en tránsito &nbsp;·&nbsp; 📦 "+entreg+" entregado(s) sin facturar</div>";
+      cardsHTML += "<div class=\"stat-sub\" style=\"color:var(--amarillo)\">~$"+tot.toFixed(2)+" cotizado</div>";
+      cardsHTML += "</div>";
+    });
+
+    var optsEstado = ESTADOS_LIST.map(function(o){ return "<option value=\""+o.v+"\"" + (filtroEstado===o.v?" selected":"") + ">"+o.l+"</option>"; }).join("");
+    var optsDueno = DUENOS_LIST.map(function(d){ return "<option value=\""+d+"\"" + (filtroDueno===d?" selected":"") + ">"+d+"</option>"; }).join("");
+
+    var filasHTML = "";
+    if (lista.length === 0) {
+      filasHTML = "<tr><td colspan=\"10\" style=\"text-align:center;color:var(--muted);padding:2rem\">Sin resultados</td></tr>";
+    } else {
+      lista.forEach(function(e) {
+        var color = COLORES[e.dueno] || "#888";
+        var sinFacturar = !awbsFacturados[e.awb];
+        var badgeClass = e.estado==="En transito" ? "badge-transito" : e.estado==="Entregado" ? "badge-PAGADA" : "badge-cancelado";
+        // Alerta si entregado sin facturar
+        var alertaHTML = (e.estado==="Entregado" && sinFacturar)
+          ? "<span style=\"background:#ffd93d22;color:#ffd93d;border:1px solid #ffd93d44;border-radius:4px;padding:2px 7px;font-size:0.68rem;margin-left:6px\">⚠️ sin facturar</span>"
+          : "";
+        var rowBg = (e.cotizado >= 100) ? "background:rgba(255,211,61,0.04);" : "";
+        filasHTML += "<tr style=\""+rowBg+"\">";
+        filasHTML += "<td><span class=\"badge-estado "+badgeClass+"\">"+e.estado+"</span>"+alertaHTML+"</td>";
+        filasHTML += "<td style=\"font-size:0.73rem\">"+e.fecha+"</td>";
+        var eventoHTML = e.ultimoEvento
+          ? "<span style=\"font-size:0.72rem;color:var(--text)\">"+e.ultimoEvento.substring(0,50)+(e.ultimoEvento.length>50?"...":"")+"</span>"
+          : "<span style=\"color:#444;font-size:0.7rem\">—</span>";
+        var syncHTML = e.ultimaActualizacion
+          ? "<span style=\"font-size:0.72rem;color:var(--muted)\">"+e.ultimaActualizacion+"</span>"
+          : "<span style=\"color:#444;font-size:0.7rem\">—</span>";
+        filasHTML += "<td>"+eventoHTML+"</td>";
+        filasHTML += "<td>"+syncHTML+"</td>";
+        filasHTML += "<td class=\"mono\" style=\"color:var(--accent);font-size:0.73rem\">"+e.awb+"</td>";
+        filasHTML += "<td><span class=\"tienda-tag\" style=\"border-color:"+color+"55;color:"+color+"\">"+e.tienda+"</span></td>";
+        filasHTML += "<td style=\"font-weight:700;color:"+color+"\">"+e.dueno+"</td>";
+        filasHTML += "<td style=\"font-size:0.82rem\">"+e.destinatario+"</td>";
+        filasHTML += "<td style=\"font-size:0.73rem;color:var(--muted)\">"+e.ciudad+"</td>";
+        filasHTML += "<td style=\"font-size:0.73rem;color:var(--muted)\">"+e.pais+"</td>";
+        filasHTML += "<td class=\"mono\" style=\"font-size:0.78rem\">"+e.peso+" kg</td>";
+        filasHTML += "<td class=\"mono\" style=\"color:var(--amarillo);font-weight:700\">"+(e.cotizado>0?"$"+e.cotizado.toFixed(2):"—")+"</td>";
+        filasHTML += "</tr>";
+      });
+    }
+
+    var html = "";
+    html += "<div class=\"seccion-titulo\">PENDIENTES DE FACTURAR <span class=\"mono\" style=\"color:var(--amarillo)\">"+pendientes.length+" envios · $"+pendientes.reduce(function(s,e){return s+(e.cotizado||0);},0).toFixed(2)+" cotizado</span></div>";
+    html += "<div style=\"margin-bottom:1rem;padding:0.6rem 1rem;background:#ffd93d11;border:1px solid #ffd93d33;border-radius:8px;font-size:0.78rem;color:var(--muted)\">";
+    html += "⚠️ <strong style=\"color:var(--amarillo)\">Pendientes de facturar</strong> incluye tanto envíos <em>En tránsito</em> como <em>Entregados</em> que aún no aparecen en ninguna factura DHL recibida.";
+    html += "</div>";
+    html += "<div class=\"cards-top\" style=\"margin-bottom:1.25rem\">"+cardsHTML+"</div>";
+    html += "<div class=\"filtros-bar\">";
+    html += "<div class=\"filtro-grupo\" style=\"flex:1\"><label>BUSCAR</label><input type=\"text\" id=\"busq-transito\" placeholder=\"Destinatario, AWB, tienda...\" value=\""+busq+"\" oninput=\"window._goT()\"></div>";
+    html += "<div class=\"filtro-grupo\"><label>ESTADO</label><select id=\"filtro-est-transito\" onchange=\"window._goT()\">"+optsEstado+"</select></div>";
+    html += "<div class=\"filtro-grupo\"><label>PERSONA</label><select id=\"filtro-dueno-transito\" onchange=\"window._goT()\">"+optsDueno+"</select></div>";
+    html += "<div class=\"filtro-resumen\"><span>"+lista.length+" resultados</span><span class=\"mono\" style=\"color:var(--amarillo)\">$"+totalCot.toFixed(2)+"</span></div>";
+    html += "</div>";
+    html += "<div class=\"tabla-wrap\"><table class=\"tabla\"><thead><tr><th>ESTADO</th><th>ÚLTIMO EVENTO</th><th>ACTUALIZADO</th><th>FECHA ENV.</th><th>AWB</th><th>TIENDA</th><th>PERSONA</th><th>DESTINATARIO</th><th>PAÍS</th><th>PESO</th><th>COTIZADO</th></tr></thead><tbody>"+filasHTML+"</tbody></table></div>";
+    html += "<div style=\"margin-top:0.75rem;padding:0.75rem 1rem;background:var(--surface);border-left:3px solid #ffd93d;border-radius:6px;font-size:0.76rem;color:var(--muted)\">";
+    html += "Para agregar nuevos envíos: usa la sección <strong style=\"color:var(--text)\">📥 IMPORTAR</strong> — pega el texto del portal DHL o sube un archivo .txt.";
+    html += "</div>";
+    document.getElementById("contenido").innerHTML = html;
+  }
+  window._goT = function() { irA("transito"); };
+
+  window._goF = function() { irA("facturas"); };
+  window._goP = function() { irA("personas"); };
+  window._goI = function() { irA("importar"); };
+
+
+
+  // ─── IMPORTAR ENVÍOS ──────────────────────────────────────────
+  function renderImportar() {
+    document.getElementById("contenido").innerHTML =
+      "<div class=\"seccion-titulo\">IMPORTAR ENVIOS GENERADOS</div>" +
+      "<div style=\"display:grid;grid-template-columns:1fr 1fr;gap:1.5rem;margin-bottom:1.5rem\">" +
+
+        "<div class=\"import-card\">" +
+          "<div class=\"import-icon\">📋</div>" +
+          "<div class=\"import-titulo\">PEGAR TEXTO</div>" +
+          "<div class=\"import-desc\">Copia los envíos del portal DHL y pégalos aquí. Igual que como lo hiciste con el archivo .txt</div>" +
+          "<textarea id=\"import-texto\" class=\"import-textarea\" placeholder=\"Pega aquí el texto copiado del portal DHL...\nEjemplo:\n1385772964\nEn tránsito\nCreado por\nronaldmamanicallo@gmail.com\nFecha de envío  Febrero 26, 2026...\"></textarea>" +
+          "<button class=\"btn-importar\" onclick=\"procesarTextoImport()\">PROCESAR TEXTO</button>" +
+        "</div>" +
+
+        "<div class=\"import-card\">" +
+          "<div class=\"import-icon\">📄</div>" +
+          "<div class=\"import-titulo\">ADJUNTAR ARCHIVO .TXT</div>" +
+          "<div class=\"import-desc\">Guarda el texto copiado como archivo .txt y súbelo aquí. El sistema lo procesará automáticamente.</div>" +
+          "<div class=\"drop-zone\" id=\"drop-zone\" ondragover=\"event.preventDefault()\" ondrop=\"handleDrop(event)\">" +
+            "<div style=\"font-size:2rem\">📁</div>" +
+            "<div>Arrastra tu archivo .txt aquí</div>" +
+            "<div style=\"color:var(--muted);font-size:0.75rem\">o haz click para seleccionar</div>" +
+            "<input type=\"file\" id=\"file-input\" accept=\".txt\" style=\"opacity:0;position:absolute;inset:0;cursor:pointer\" onchange=\"handleFileSelect(event)\">" +
+          "</div>" +
+          "<button class=\"btn-importar\" onclick=\"document.getElementById('file-input').click()\">SELECCIONAR ARCHIVO</button>" +
+        "</div>" +
+
+      "</div>" +
+
+      "<div id=\"import-preview\" style=\"display:none\">" +
+        "<div class=\"seccion-titulo\">VISTA PREVIA — ENVÍOS DETECTADOS" +
+          "<div style=\"display:flex;gap:0.75rem\">" +
+            "<button class=\"btn-agregar\" style=\"background:var(--verde);color:#000\" onclick=\"confirmarImport()\">✅ CONFIRMAR E IMPORTAR</button>" +
+            "<button class=\"btn-agregar\" style=\"background:var(--surface2);color:var(--muted)\" onclick=\"cancelarImport()\">CANCELAR</button>" +
+          "</div>" +
+        "</div>" +
+        "<div id=\"import-tabla\"></div>" +
+      "</div>" +
+
+      "<div style=\"padding:1rem;background:var(--surface);border:1px solid #00d4ff33;border-radius:8px;font-size:0.78rem;color:var(--muted);line-height:2\">" +
+        "<strong style=\"color:var(--accent);font-size:0.85rem\">¿Cómo usar esto?</strong><br>" +
+        "<strong style=\"color:var(--text)\">OPCIÓN 1 — Pegar texto:</strong><br>" +
+        "1. Entra al portal DHL: <strong style=\"color:var(--accent)\">mydhl.express.dhl.com</strong><br>" +
+        "2. Ve a <em>Mis Envíos</em> — selecciona todos con Ctrl+A<br>" +
+        "3. Copia con Ctrl+C<br>" +
+        "4. Pega en el cuadro de texto de la izquierda y click <strong>PROCESAR TEXTO</strong><br>" +
+        "<br><strong style=\"color:var(--text)\">OPCIÓN 2 — Archivo .txt:</strong><br>" +
+        "1. Pega el texto copiado en el Bloc de Notas (Notepad)<br>" +
+        "2. Guarda como archivo .txt<br>" +
+        "3. Arrastra el archivo al cuadro derecho o haz click en <strong>SELECCIONAR ARCHIVO</strong><br>" +
+        "<br><strong style=\"color:var(--amarillo)\">📌 Después de importar:</strong> Los envíos aparecen automáticamente en <strong style=\"color:var(--text)\">🚚 EN TRÁNSITO</strong> (sección Pendientes de facturar). Los entregados sin facturar también se muestran con alerta ⚠️<br>" +
+        "<br><strong style=\"color:var(--text)\">Datos que se detectan:</strong> AWB · Estado · Tienda · Destinatario · País · Ciudad · Fecha · Precio cotizado · Peso" +
+      "</div>";
+  }
+
+  var enviosPendientesImport = [];
+
+  function parsearTextoDHL(texto) {
+    var lines = texto.split("\n");
+    var envios = [];
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i].trim();
+      if (/^\d{10}$/.test(line)) {
+        var awb = line;
+        var estado = lines[i+1] ? lines[i+1].trim() : "";
+        var tienda = "";
+        var destinatario = "";
+        var ciudad = "";
+        var pais = "";
+        var fecha = "";
+        var cotizado = 0;
+        var peso = 0;
+        var desc = "";
+
+        for (var j = i; j < Math.min(i+45, lines.length); j++) {
+          var l = lines[j].trim();
+          if (l.indexOf("Fecha de envio") === 0 || l.indexOf("Fecha de env") === 0) {
+            fecha = l.replace(/Fecha de env[^\t]*/,"").replace(/\t/g,"").trim();
+            if (!fecha && lines[j+1]) fecha = lines[j+1].trim();
+          }
+          if (l.indexOf("Cargo total") === 0) {
+            var next = lines[j+1] ? lines[j+1].trim() : "";
+            var m = next.match(/([\d.]+)/);
+            if (m) cotizado = parseFloat(m[1]);
+          }
+          if (l.indexOf("Piezas Peso") === 0) {
+            var pm = l.match(/([\d.]+)\s*kg/);
+            if (pm) peso = parseFloat(pm[1]);
+          }
+          if (l === "Enviar desde" && lines[j+1]) {
+            var tr = lines[j+1].trim();
+            if (tr && tr !== "Yasmani Mamani" && tr !== "yasmani Mamani" && tr.indexOf("@") < 0) tienda = tr;
+          }
+          if (l === "Envie a" && lines[j+1]) {
+            destinatario = lines[j+1].trim();
+            for (var k=j+1; k<Math.min(j+6,lines.length); k++) {
+              var cp = lines[k].trim();
+              if (cp.indexOf(",") > 0) {
+                var parts = cp.split(",");
+                ciudad = parts[0].trim();
+                pais = parts[parts.length-1].trim();
+                break;
+              }
+            }
+          }
+          if (l.indexOf("Descripcion") === 0 && l.length > 15 && desc === "") {
+            desc = l.replace("Descripcion","").trim();
+          }
+        }
+
+        if (awb && cotizado > 0) {
+          var dueno = DUENOS[tienda] || "?";
+          envios.push({awb:awb,estado:estado,tienda:tienda,dueno:dueno,destinatario:destinatario,ciudad:ciudad,pais:pais,fecha:fecha,cotizado:cotizado,peso:peso,desc:desc});
+        }
+      }
+      i++;
+    }
+    return envios;
+  }
+
+  window.procesarTextoImport = function() {
+    var texto = document.getElementById("import-texto").value;
+    if (!texto.trim()) { alert("Pega el texto primero"); return; }
+    var envios = parsearTextoDHL(texto);
+    mostrarPreviewImport(envios);
+  };
+
+  window.handleFileSelect = function(event) {
+    var file = event.target.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function(e) {
+      var envios = parsearTextoDHL(e.target.result);
+      mostrarPreviewImport(envios);
+    };
+    reader.readAsText(file);
+  };
+
+  window.handleDrop = function(event) {
+    event.preventDefault();
+    var file = event.dataTransfer.files[0];
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function(e) {
+      var envios = parsearTextoDHL(e.target.result);
+      mostrarPreviewImport(envios);
+    };
+    reader.readAsText(file);
+  };
+
+  function mostrarPreviewImport(envios) {
+    enviosPendientesImport = envios;
+    var preview = document.getElementById("import-preview");
+    if (!preview) return;
+    preview.style.display = "block";
+
+    if (envios.length === 0) {
+      document.getElementById("import-tabla").innerHTML = "<div class=\"vacio\">No se detectaron envíos válidos. Verifica el formato del texto.</div>";
+      return;
+    }
+
+    var totalCot = envios.reduce(function(s,e){ return s+e.cotizado; },0);
+    var html = "<div style=\"margin-bottom:1rem;font-size:0.82rem;color:var(--muted)\">Se detectaron <strong style=\"color:var(--text)\">" + envios.length + " envíos</strong> · Total cotizado: <strong style=\"color:var(--amarillo)\">$" + totalCot.toFixed(2) + "</strong></div>";
+    html += "<div class=\"tabla-wrap\"><table class=\"tabla\"><thead><tr><th>AWB</th><th>ESTADO</th><th>TIENDA</th><th>PERSONA</th><th>DESTINATARIO</th><th>PAIS</th><th>FECHA</th><th>COTIZADO</th><th>PESO</th></tr></thead><tbody>";
+    envios.forEach(function(e) {
+      var color = COLORES[e.dueno] || "#888";
+      var badgeClass = e.estado.indexOf("transito") >= 0 || e.estado.indexOf("tránsito") >= 0 ? "badge-transito" : e.estado === "Entregado" ? "badge-PAGADA" : "badge-cancelado";
+      html += "<tr>";
+      html += "<td class=\"mono\" style=\"color:var(--accent);font-size:0.75rem\">" + e.awb + "</td>";
+      html += "<td><span class=\"badge-estado " + badgeClass + "\">" + e.estado + "</span></td>";
+      html += "<td><span class=\"tienda-tag\" style=\"color:" + color + "\">" + (e.tienda||"?") + "</span></td>";
+      html += "<td style=\"color:" + color + ";font-weight:700\">" + e.dueno + "</td>";
+      html += "<td style=\"font-size:0.82rem\">" + e.destinatario + "</td>";
+      html += "<td style=\"font-size:0.75rem;color:var(--muted)\">" + e.pais + "</td>";
+      html += "<td style=\"font-size:0.75rem\">" + e.fecha + "</td>";
+      html += "<td class=\"mono\" style=\"color:var(--amarillo)\">$" + e.cotizado.toFixed(2) + "</td>";
+      html += "<td class=\"mono\">" + e.peso + " kg</td>";
+      html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+    document.getElementById("import-tabla").innerHTML = html;
+    document.getElementById("import-preview").scrollIntoView({behavior:"smooth"});
+  }
+
+  window.confirmarImport = async function() {
+    if (enviosPendientesImport.length === 0) return;
+    mostrarNotificacion("Guardando " + enviosPendientesImport.length + " envíos...");
+    for (var i=0; i<enviosPendientesImport.length; i++) {
+      var e = enviosPendientesImport[i];
+      try {
+        var {setDoc, doc: docRef} = await import("https://www.gstatic.com/firebasejs/10.8.0/firebase-firestore.js");
+        await setDoc(docRef(db, "envios_generados", e.awb), Object.assign({}, e, {importadoEn: new Date().toISOString()}));
+      } catch(err) { console.error(err); }
+    }
+    // Agregar a ENVIOS_GENERADOS en memoria
+    enviosPendientesImport.forEach(function(e) {
+      var existe = ENVIOS_GENERADOS.findIndex(function(x){ return x.awb === e.awb; });
+      if (existe >= 0) ENVIOS_GENERADOS[existe] = e;
+      else ENVIOS_GENERADOS.push(e);
+    });
+    enviosPendientesImport = [];
+    mostrarNotificacion("✅ " + ENVIOS_GENERADOS.length + " envíos importados correctamente");
+    irA("transito");
+  };
+
+  window.cancelarImport = function() {
+    enviosPendientesImport = [];
+    document.getElementById("import-preview").style.display = "none";
+  };
+
+  // ─── MODALES ───────────────────────────────────────────────────
+  window.abrirModalPago = function(persona) {
+    const s = getSaldoPorPersona(persona);
+    document.getElementById("modal-overlay").style.display = "flex";
+    document.getElementById("modal-contenido").innerHTML = `
+      <div class="modal-header">
+        <div class="modal-dot" style="background:${COLORES[persona]}"></div>
+        <h2>REGISTRAR PAGO — ${persona}</h2>
+        <button onclick="cerrarModal()" class="modal-cerrar">✕</button>
+      </div>
+      <div class="modal-saldo">Saldo pendiente: <strong class="rojo">$${s.saldo.toFixed(2)}</strong></div>
+      <div class="form-group">
+        <label>MONTO ($)</label>
+        <input type="number" id="pago-monto" placeholder="0.00" step="0.01" max="${s.saldo.toFixed(2)}">
+      </div>
+      <div class="form-group">
+        <label>CONCEPTO</label>
+        <input type="text" id="pago-concepto" placeholder="Ej: Abono factura F300-611044">
+      </div>
+      <div class="form-group">
+        <label>VOUCHER / REFERENCIA</label>
+        <input type="text" id="pago-voucher" placeholder="Número de operación o transferencia">
+      </div>
+      <button class="btn-confirmar" style="background:${COLORES[persona]}" onclick="
+        const m=document.getElementById('pago-monto').value;
+        const c=document.getElementById('pago-concepto').value;
+        const v=document.getElementById('pago-voucher').value;
+        if(!m||m<=0){alert('Ingresa un monto válido');return;}
+        agregarPago('${persona}',m,c,v)
+      ">CONFIRMAR PAGO</button>
+    `;
+  }
+
+  window.abrirModalPagoGeneral = function() {
+    const personas = ["RONALD", "ELY", "NANCY", "CRIS", "RONI"];
+    document.getElementById("modal-overlay").style.display = "flex";
+    document.getElementById("modal-contenido").innerHTML = `
+      <div class="modal-header">
+        <h2>REGISTRAR PAGO</h2>
+        <button onclick="cerrarModal()" class="modal-cerrar">✕</button>
+      </div>
+      <div class="form-group">
+        <label>PERSONA</label>
+        <select id="pago-persona">
+          ${personas.map(p=>`<option value="${p}">${p}</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-group">
+        <label>MONTO ($)</label>
+        <input type="number" id="pago-monto2" placeholder="0.00" step="0.01">
+      </div>
+      <div class="form-group">
+        <label>CONCEPTO</label>
+        <input type="text" id="pago-concepto2" placeholder="Ej: Abono factura F300-611044">
+      </div>
+      <div class="form-group">
+        <label>VOUCHER / REFERENCIA</label>
+        <input type="text" id="pago-voucher2" placeholder="Número de operación o transferencia">
+      </div>
+      <button class="btn-confirmar" onclick="
+        const p=document.getElementById('pago-persona').value;
+        const m=document.getElementById('pago-monto2').value;
+        const c=document.getElementById('pago-concepto2').value;
+        const v=document.getElementById('pago-voucher2').value;
+        if(!m||m<=0){alert('Ingresa un monto válido');return;}
+        agregarPago(p,m,c,v)
+      ">CONFIRMAR PAGO</button>
+    `;
+  }
+
+  window.abrirModalFactura = function() {
+    document.getElementById("modal-overlay").style.display = "flex";
+    document.getElementById("modal-contenido").innerHTML = `
+      <div class="modal-header">
+        <h2>+ NUEVA FACTURA</h2>
+        <button onclick="cerrarModal()" class="modal-cerrar">✕</button>
+      </div>
+      <div class="form-group">
+        <label>NÚMERO DE FACTURA</label>
+        <input type="text" id="fact-numero" placeholder="Ej: F300-616000">
+      </div>
+      <div class="form-group">
+        <label>FECHA EMISIÓN</label>
+        <input type="date" id="fact-fecha">
+      </div>
+      <div class="form-group">
+        <label>FECHA VENCIMIENTO</label>
+        <input type="date" id="fact-vence">
+      </div>
+      <div class="form-group">
+        <label>MONTO TOTAL ($)</label>
+        <input type="number" id="fact-total" placeholder="0.00" step="0.01">
+      </div>
+      <div class="form-group">
+        <label>ESTADO</label>
+        <select id="fact-estado">
+          <option value="PENDIENTE">PENDIENTE</option>
+          <option value="VENCIDA">VENCIDA</option>
+        </select>
+      </div>
+      <button class="btn-confirmar" onclick="
+        const n=document.getElementById('fact-numero').value;
+        const f=document.getElementById('fact-fecha').value;
+        const v=document.getElementById('fact-vence').value;
+        const t=document.getElementById('fact-total').value;
+        const e=document.getElementById('fact-estado').value;
+        if(!n||!f||!t){alert('Completa los campos requeridos');return;}
+        agregarFactura({numero:n,fecha:f,vencimiento:v,total:parseFloat(t),estado:e,tiendas:{}})
+      ">GUARDAR FACTURA</button>
+    `;
+  }
+
+  window.cerrarModal = function() {
+    document.getElementById("modal-overlay").style.display = "none";
+  }
+
+  window.agregarPago = agregarPago;
+  window.agregarFactura = agregarFactura;
+
+  // ─── NAVEGACIÓN ────────────────────────────────────────────────
+  window.irA = function(vista) {
+    vistaActual = vista;
+    document.querySelectorAll(".nav-item").forEach(n => n.classList.remove("activo"));
+    document.getElementById("nav-" + vista)?.classList.add("activo");
+    renderizar();
+  }
+
+  function mostrarLoader(show) {
+    document.getElementById("loader").style.display = show ? "flex" : "none";
+  }
+
+  function mostrarNotificacion(msg) {
+    const n = document.getElementById("notif");
+    n.textContent = msg;
+    n.style.opacity = "1";
+    n.style.transform = "translateY(0)";
+    setTimeout(() => { n.style.opacity = "0"; n.style.transform = "translateY(20px)"; }, 3000);
+  }
+
+  // ─── INIT ──────────────────────────────────────────────────────
+  window.addEventListener("DOMContentLoaded", inicializar);
+</script>
+<style>
+  :root {
+    --bg: #0a0a0f;
+    --surface: #12121a;
+    --surface2: #1a1a26;
+    --border: #2a2a3a;
+    --text: #e8e8f0;
+    --muted: #6b6b8a;
+    --accent: #00d4ff;
+    --rojo: #ff4757;
+    --verde: #2ed573;
+    --amarillo: #ffd93d;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Syne', sans-serif; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; }
+  .mono { font-family: 'DM Mono', monospace; }
+
+  /* SIDEBAR */
+  .sidebar {
+    width: 220px; min-height: 100vh; background: var(--surface);
+    border-right: 1px solid var(--border); padding: 2rem 1rem;
+    display: flex; flex-direction: column; gap: 0.5rem; position: fixed;
+  }
+  .logo { font-size: 1.1rem; font-weight: 800; color: var(--accent); margin-bottom: 1.5rem; letter-spacing: 0.1em; }
+  .logo span { color: var(--muted); font-weight: 400; }
+  .nav-item {
+    display: flex; align-items: center; gap: 0.75rem; padding: 0.75rem 1rem;
+    border-radius: 8px; cursor: pointer; color: var(--muted); font-size: 0.85rem;
+    font-weight: 600; letter-spacing: 0.05em; transition: all 0.2s; border: none; background: none; width: 100%;
+  }
+  .nav-item:hover { background: var(--surface2); color: var(--text); }
+  .nav-item.activo { background: var(--accent)18; color: var(--accent); }
+  .nav-icon { font-size: 1.1rem; }
+  .nav-badge-wrap { margin-left: auto; }
+  #nav-badge { background: var(--rojo); color: white; border-radius: 999px; padding: 1px 7px; font-size: 0.7rem; }
+
+  /* MAIN */
+  .main { margin-left: 220px; flex: 1; padding: 2rem; min-height: 100vh; }
+  .seccion-titulo {
+    font-size: 0.75rem; font-weight: 700; letter-spacing: 0.15em; color: var(--muted);
+    margin-bottom: 1.25rem; display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* CARDS STATS */
+  .cards-top { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+  .card-stat {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.5rem; position: relative; overflow: hidden;
+  }
+  .card-stat::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 3px; }
+  .card-rojo::before { background: var(--rojo); }
+  .card-verde::before { background: var(--verde); }
+  .card-azul::before { background: var(--accent); }
+  .stat-label { font-size: 0.7rem; letter-spacing: 0.12em; color: var(--muted); margin-bottom: 0.5rem; }
+  .stat-valor { font-size: 1.8rem; font-weight: 800; font-family: 'DM Mono', monospace; }
+  .card-rojo .stat-valor { color: var(--rojo); }
+  .card-verde .stat-valor { color: var(--verde); }
+  .card-azul .stat-valor { color: var(--accent); }
+  .stat-sub { font-size: 0.72rem; color: var(--muted); margin-top: 0.4rem; }
+
+  /* PERSONAS GRID */
+  .personas-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem; }
+  .persona-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 1.25rem; cursor: pointer; transition: all 0.2s;
+  }
+  .persona-card:hover { border-color: var(--accent)66; transform: translateY(-2px); }
+  .persona-header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem; }
+  .persona-dot { width: 10px; height: 10px; border-radius: 50%; }
+  .persona-nombre { font-weight: 700; font-size: 0.9rem; flex: 1; }
+  .persona-pct { font-size: 0.75rem; color: var(--muted); font-family: 'DM Mono'; }
+  .persona-deuda { font-size: 1.5rem; font-weight: 800; font-family: 'DM Mono'; color: var(--rojo); margin-bottom: 0.75rem; }
+  .persona-barra-bg { background: var(--surface2); border-radius: 999px; height: 4px; margin-bottom: 0.5rem; }
+  .persona-barra-fill { height: 4px; border-radius: 999px; transition: width 0.5s ease; }
+  .persona-detalle { font-size: 0.68rem; color: var(--muted); font-family: 'DM Mono'; margin-bottom: 0.75rem; }
+  .persona-boton { border: 1px solid; border-radius: 6px; padding: 0.4rem 0.75rem; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.08em; text-align: center; transition: all 0.2s; }
+  .persona-card:hover .persona-boton { opacity: 0.8; }
+
+  /* ALERTAS */
+  .alertas-lista { display: flex; flex-direction: column; gap: 0.5rem; }
+  .alerta-item {
+    background: var(--surface); border: 1px solid var(--rojo)44; border-radius: 8px;
+    padding: 0.75rem 1rem; display: flex; align-items: center; gap: 1rem;
+  }
+  .alerta-sunat { border-color: var(--amarillo)44; }
+  .alerta-badge { background: var(--rojo); color: white; border-radius: 4px; padding: 2px 8px; font-size: 0.65rem; font-weight: 700; letter-spacing: 0.08em; white-space: nowrap; }
+  .alerta-num { font-family: 'DM Mono'; font-size: 0.85rem; flex: 1; }
+  .alerta-monto { font-family: 'DM Mono'; font-weight: 700; color: var(--rojo); }
+  .alerta-fecha { font-size: 0.72rem; color: var(--muted); }
+
+  /* TABLA */
+  .tabla-wrap { overflow-x: auto; }
+  .tabla { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  .tabla th { padding: 0.75rem 1rem; text-align: left; font-size: 0.7rem; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid var(--border); }
+  .tabla td { padding: 0.85rem 1rem; border-bottom: 1px solid var(--border)77; }
+  .tabla tr:hover td { background: var(--surface2); }
+  .fila-vencida td { background: var(--rojo)08; }
+  .badge-estado { padding: 3px 10px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; letter-spacing: 0.06em; }
+  .badge-VENCIDA { background: var(--rojo)22; color: var(--rojo); }
+  .badge-PENDIENTE { background: var(--amarillo)22; color: var(--amarillo); }
+  .badge-PAGADA { background: var(--verde)22; color: var(--verde); }
+  .verde { color: var(--verde); }
+  .rojo { color: var(--rojo); }
+  .vacio { padding: 3rem; text-align: center; color: var(--muted); }
+
+  /* PERSONA DETALLE */
+  .persona-detalle-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; margin-bottom: 1rem; overflow: hidden; }
+  .persona-detalle-header { padding: 1.5rem; display: flex; align-items: center; gap: 1.5rem; }
+  .persona-nombre-lg { font-size: 1.2rem; font-weight: 800; }
+  .tiendas-tags { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.4rem; }
+  .tienda-tag { background: var(--surface2); border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px; font-size: 0.68rem; color: var(--muted); }
+  .persona-nums { display: flex; gap: 1.5rem; margin-left: auto; }
+  .num-item { display: flex; flex-direction: column; align-items: center; gap: 0.25rem; }
+  .num-label { font-size: 0.65rem; letter-spacing: 0.1em; color: var(--muted); }
+  .num-val { font-family: 'DM Mono'; font-weight: 700; font-size: 1rem; }
+  .btn-pagar { padding: 0.6rem 1.25rem; border-radius: 8px; border: none; color: #000; font-weight: 800; font-size: 0.8rem; cursor: pointer; letter-spacing: 0.06em; }
+  .pagos-mini { border-top: 1px solid var(--border); padding: 1rem 1.5rem; }
+  .pagos-mini-titulo { font-size: 0.65rem; letter-spacing: 0.12em; color: var(--muted); margin-bottom: 0.75rem; }
+  .pago-mini-item { display: flex; gap: 1.5rem; font-size: 0.82rem; padding: 0.4rem 0; border-bottom: 1px solid var(--border)44; }
+  .dot-persona { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 0.5rem; }
+  .voucher-tag { background: var(--surface2); border-radius: 4px; padding: 2px 8px; font-size: 0.75rem; }
+
+  /* BOTONES */
+  .btn-agregar { background: var(--accent); color: #000; border: none; padding: 0.4rem 1rem; border-radius: 6px; font-weight: 700; font-size: 0.72rem; letter-spacing: 0.06em; cursor: pointer; }
+
+  /* MODAL */
+  #modal-overlay { display: none; position: fixed; inset: 0; background: #000000bb; z-index: 1000; align-items: center; justify-content: center; }
+  #modal-contenido { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 2rem; width: 100%; max-width: 440px; }
+  .modal-header { display: flex; align-items: center; gap: 0.75rem; margin-bottom: 1.5rem; }
+  .modal-header h2 { font-size: 1rem; font-weight: 800; letter-spacing: 0.06em; flex: 1; }
+  .modal-cerrar { background: none; border: none; color: var(--muted); font-size: 1.2rem; cursor: pointer; }
+  .modal-dot { width: 12px; height: 12px; border-radius: 50%; }
+  .modal-saldo { background: var(--surface2); border-radius: 8px; padding: 0.75rem 1rem; margin-bottom: 1.25rem; font-size: 0.85rem; color: var(--muted); }
+  .form-group { margin-bottom: 1rem; }
+  .form-group label { display: block; font-size: 0.7rem; letter-spacing: 0.1em; color: var(--muted); margin-bottom: 0.4rem; }
+  .form-group input, .form-group select { width: 100%; background: var(--surface2); border: 1px solid var(--border); color: var(--text); padding: 0.65rem 0.85rem; border-radius: 8px; font-family: 'DM Mono'; font-size: 0.9rem; outline: none; }
+  .form-group input:focus, .form-group select:focus { border-color: var(--accent)66; }
+  .btn-confirmar { width: 100%; padding: 0.85rem; border-radius: 10px; border: none; color: #000; font-weight: 800; font-size: 0.9rem; cursor: pointer; letter-spacing: 0.06em; margin-top: 0.5rem; }
+
+  /* LOADER */
+  #loader { position: fixed; inset: 0; background: var(--bg); z-index: 9999; display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 1rem; }
+  .loader-ring { width: 40px; height: 40px; border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* NOTIF */
+  #notif { position: fixed; bottom: 2rem; right: 2rem; background: var(--verde); color: #000; padding: 0.75rem 1.25rem; border-radius: 10px; font-weight: 700; font-size: 0.85rem; opacity: 0; transform: translateY(20px); transition: all 0.3s; z-index: 9998; }
+
+  .filtros-bar { display: flex; align-items: flex-end; gap: 1rem; flex-wrap: wrap; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 1rem; margin-bottom: 1.25rem; }
+  .filtro-grupo { display: flex; flex-direction: column; gap: 0.3rem; }
+  .filtro-grupo label { font-size: 0.65rem; letter-spacing: 0.1em; color: var(--muted); }
+  .filtro-grupo input, .filtro-grupo select { background: var(--surface2); border: 1px solid var(--border); color: var(--text); padding: 0.5rem 0.75rem; border-radius: 6px; font-family: "DM Mono"; font-size: 0.82rem; outline: none; }
+  .filtro-resumen { margin-left: auto; display: flex; gap: 1.5rem; align-items: center; font-size: 0.8rem; }
+  .amarillo { color: var(--amarillo); }
+
+  .import-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 1.5rem; display: flex; flex-direction: column; gap: 1rem; }
+  .import-icon { font-size: 2rem; }
+  .import-titulo { font-size: 0.85rem; font-weight: 800; letter-spacing: 0.1em; }
+  .import-desc { font-size: 0.78rem; color: var(--muted); line-height: 1.6; }
+  .import-textarea { background: var(--surface2); border: 1px solid var(--border); color: var(--text); padding: 0.75rem; border-radius: 8px; font-family: 'DM Mono', monospace; font-size: 0.75rem; resize: vertical; min-height: 180px; outline: none; width: 100%; }
+  .import-textarea:focus { border-color: var(--accent)66; }
+  .btn-importar { background: var(--accent); color: #000; border: none; padding: 0.7rem 1rem; border-radius: 8px; font-weight: 800; font-size: 0.8rem; cursor: pointer; letter-spacing: 0.06em; }
+  .drop-zone { border: 2px dashed var(--border); border-radius: 10px; padding: 2rem; text-align: center; position: relative; display: flex; flex-direction: column; align-items: center; gap: 0.5rem; font-size: 0.82rem; color: var(--muted); transition: border-color 0.2s; min-height: 140px; justify-content: center; }
+  .drop-zone:hover { border-color: var(--accent)66; color: var(--text); }
+  .badge-transito { background: var(--amarillo)22; color: var(--amarillo); padding: 3px 10px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
+  .badge-cancelado { background: #88888822; color: #888; padding: 3px 10px; border-radius: 999px; font-size: 0.68rem; font-weight: 700; }
+  .persona-envios-wrap { border-top: 1px solid var(--border); }
+  .factura-envios-bloque { border-bottom: 1px solid var(--border)55; padding: 1rem 1.5rem; }
+  .factura-envios-header { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem; flex-wrap: wrap; }
+  .tabla-envios { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  .tabla-envios th { padding: 0.5rem 0.75rem; text-align: left; font-size: 0.65rem; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid var(--border); }
+  .tabla-envios td { padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border)33; }
+  .tabla-envios tr:hover td { background: var(--surface2); }
+  .toggle-icon { color: var(--muted); font-size: 0.8rem; cursor: pointer; }
+  .persona-detalle-header { cursor: pointer; transition: background 0.15s; }
+  .persona-detalle-header:hover { background: var(--surface2)55; }
+
+
+  @media (max-width: 768px) {
+    .sidebar { width: 60px; padding: 1rem 0.5rem; }
+    .nav-item span:not(.nav-icon) { display: none; }
+    .logo { font-size: 0.7rem; }
+    .main { margin-left: 60px; padding: 1rem; }
+    .cards-top { grid-template-columns: 1fr; }
+    .personas-grid { grid-template-columns: 1fr 1fr; }
+    .persona-detalle-header { flex-wrap: wrap; }
+    .persona-nums { gap: 1rem; }
+  }
+</style>
+</head>
+<body>
+
+<div id="loader">
+  <div class="loader-ring"></div>
+  <div style="font-size:0.8rem;color:var(--muted);letter-spacing:0.1em">CONECTANDO CON FIREBASE...</div>
+</div>
+
+<nav class="sidebar">
+  <div class="logo">DHL<span>/RONALD</span></div>
+  <button id="nav-dashboard" class="nav-item activo" onclick="irA('dashboard')">
+    <span class="nav-icon">📊</span>
+    <span>DASHBOARD</span>
+    <span class="nav-badge-wrap"><span id="nav-badge">0</span></span>
+  </button>
+  <button id="nav-facturas" class="nav-item" onclick="window._goF()">
+    <span class="nav-icon">🧾</span>
+    <span>FACTURAS</span>
+  </button>
+  <button id="nav-pagos" class="nav-item" onclick="irA('pagos')">
+    <span class="nav-icon">💰</span>
+    <span>PAGOS</span>
+  </button>
+  <button id="nav-personas" class="nav-item" onclick="window._goP()">
+    <span class="nav-icon">👥</span>
+    <span>PERSONAS</span>
+  </button>
+  <button id="nav-envios" class="nav-item" onclick="window._goE()">
+    <span class="nav-icon">🔍</span>
+    <span>ENVÍOS</span>
+  </button>
+  <button id="nav-transito" class="nav-item" onclick="window._goT()">
+    <span class="nav-icon">🚚</span>
+    <span>EN TRÁNSITO</span>
+    <span class="nav-badge-wrap"><span id="badge-transito" style="background:#ffd93d;color:#000;border-radius:999px;padding:1px 7px;font-size:0.7rem">11</span></span>
+  </button>
+  <button id="nav-importar" class="nav-item" onclick="window._goI()">
+    <span class="nav-icon">📥</span>
+    <span>IMPORTAR</span>
+  </button>
+</nav>
+
+<main class="main">
+  <div id="contenido"></div>
+</main>
+
+<div id="modal-overlay" onclick="if(event.target===this)cerrarModal()">
+  <div id="modal-contenido"></div>
+</div>
+
+<div id="notif"></div>
+
+</body>
+</html>
